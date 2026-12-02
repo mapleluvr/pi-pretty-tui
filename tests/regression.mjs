@@ -1,3 +1,4 @@
+import { anyRouterErrors, anyRouterRequestIds } from "./error-folding-fixtures.mjs";
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -41,6 +42,7 @@ const originalPrototypeMethods = [
   ["CustomMessageComponent.handleMouse", CustomMessageComponent.prototype, "handleMouse"],
   ["ToolExecutionComponent.markExecutionStarted", ToolExecutionComponent.prototype, "markExecutionStarted"],
   ["ToolExecutionComponent.setExpanded", ToolExecutionComponent.prototype, "setExpanded"],
+  ["ToolExecutionComponent.updateDisplay", ToolExecutionComponent.prototype, "updateDisplay"],
   ["ToolExecutionComponent.render", ToolExecutionComponent.prototype, "render"],
   ["ToolExecutionComponent.handleMouse", ToolExecutionComponent.prototype, "handleMouse"],
   ["InteractiveMode.setToolsExpanded", InteractiveMode.prototype, "setToolsExpanded"],
@@ -52,6 +54,7 @@ const originalPrototypeMethods = [
   ["InteractiveMode.showStatus", InteractiveMode.prototype, "showStatus"],
   ["InteractiveMode.showWarning", InteractiveMode.prototype, "showWarning"],
   ["InteractiveMode.showError", InteractiveMode.prototype, "showError"],
+  ["InteractiveMode.showExtensionError", InteractiveMode.prototype, "showExtensionError"],
   ["InteractiveMode.addCacheMissNotice", InteractiveMode.prototype, "addCacheMissNotice"],
   ["InteractiveMode.maybeShowCacheMissNotice", InteractiveMode.prototype, "maybeShowCacheMissNotice"],
   ["InteractiveMode.addMessageToChat", InteractiveMode.prototype, "addMessageToChat"],
@@ -1747,8 +1750,11 @@ for (const name of ["find", "grep"]) {
   const lines = children.at(-2).render(30).map(stripTerminalSequences);
   assert.ok(lines.every((line) => visibleWidth(line) <= 30));
   assert.match(lines.join("\n"), /×2/);
-  assert.equal((lines.join("").match(/FULL_ERROR_DETAIL/g) ?? []).length, 12);
-  assert.ok(!lines.join("\n").includes("…"));
+  assert.ok(lines.length <= 7);
+  assert.match(lines.at(-1), /…/);
+  const wide = children.at(-2).render(100).map(stripTerminalSequences).join("\n");
+  assert.equal((wide.match(/FULL_ERROR_DETAIL/g) ?? []).length, 12);
+  assert.ok(!wide.includes("…"));
   // Rebuild the same pure assistant sequence without relying on render order.
   const restored = [first, second, third].map((component, index) => new AssistantMessageComponent({ ...rawMessage, timestamp: `restored-error-${index}` }));
   children.splice(0, children.length, ...restored);
@@ -1795,14 +1801,14 @@ for (const name of ["find", "grep"]) {
     assert.ok(plain().includes(errors[0]), "the representative must retain its complete original trace and text");
     assert.equal(children.length, 5);
 
-    // Affix matching is provider/field-name agnostic and supports multiple
-    // changing opaque IDs, not just one hard-coded trace_id replacement.
+    // Explicit request metadata works across providers and supports multiple
+    // changing IDs while preserving the surrounding template.
     for (const [first, second] of [
       ["Gateway failed [request_id=0123456789abcdef]", "Gateway failed [request_id=fedcba987654321001234567]"],
-      ["Service timeout; correlation=550e8400-e29b-41d4-a716-446655440000; retry later",
-        "Service timeout; correlation=123e4567-e89b-12d3-a456-426614174000; retry later"],
-      ['Provider rejected {"trace":"0123456789abcdef","request":"abcdef0123456789"}',
-        'Provider rejected {"trace":"fedcba9876543210","request":"9876543210abcdef"}'],
+      ["Service timeout; correlation_id=550e8400-e29b-41d4-a716-446655440000; retry later",
+        "Service timeout; correlation_id=123e4567-e89b-12d3-a456-426614174000; retry later"],
+      ['Provider rejected {"trace_id":"0123456789abcdef","request_id":"abcdef0123456789"}',
+        'Provider rejected {"trace_id":"fedcba9876543210","request_id":"9876543210abcdef"}'],
     ]) {
       children.length = 0;
       show("Error\n" + first);
@@ -1850,7 +1856,7 @@ for (const name of ["find", "grep"]) {
       ["error type", errors[1].replace("invalid_request_error", "server_error")],
       ["code", errors[1].replace('"code":null', '"code":"different"')],
       ["missing trace", errors[1].replace(` [trace_id=${traceIds[1]}]`, "")],
-      ["unknown annotation", errors[1].replace("trace_id=", "request_id=")],
+      ["metadata label changed", errors[1].replace("trace_id=", "request_id=")],
       ["malformed trace", errorText("not-a-trace")],
       ["trailing detail", errors[1] + "\nA different failure detail"],
     ]) {
@@ -1875,6 +1881,98 @@ for (const name of ["find", "grep"]) {
       new AssistantMessageComponent(message(errors[1], 1, [{ type: "text", text: "Partial answer" }])));
     assert.equal((plain().match(/✕ Error/g) ?? []).length, 2);
     assert.ok(plain().includes("Partial answer"));
+  }
+  await commands.get("pretty-tui").handler("clean", commandContext);
+}
+
+// Template folding accepts explicitly labelled request metadata, while every
+// other byte and the assistant's provider/model/API identity stay significant.
+{
+  const commandContext = { hasUI: true, ui: { notify() {} } };
+  for (const mode of ["clean", "compact"]) {
+    await commands.get("pretty-tui").handler(mode, commandContext);
+    await emit("session_start", {}, sessionContext([]));
+    const children = [];
+    const host = {
+      ui: { requestRender() {} },
+      chatContainer: { children, addChild(component) { children.push(component); } },
+    };
+    const show = (text) => InteractiveMode.prototype.showError.call(host, "Error\n" + text);
+    const plain = (width = 500) => children.flatMap((component) => component.render(width))
+      .map(stripTerminalSequences).join("\n");
+    const message = (errorMessage, index, extra = {}) => ({
+      role: "assistant", provider: "anyrouter", model: "gpt-6-astra", api: "openai-responses",
+      timestamp: `anyrouter-${index}`, stopReason: "error", errorMessage, content: [], ...extra,
+    });
+    for (const error of anyRouterErrors) show(error);
+    assert.equal((plain().match(/✕ Error/g) ?? []).length, 1, `${mode}: the four AnyRouter failures fold`);
+    assert.match(plain(), /×4/);
+    assert.ok(plain().includes(anyRouterErrors[0]), "representative preserves the first raw payload");
+    assert.equal(children.length, 4, "all original UI components remain available");
+
+    const messages = anyRouterErrors.map((error, index) => message(error, index));
+    const before = JSON.stringify(messages);
+    const restore = () => children.splice(0, children.length, ...messages.map((value) => new AssistantMessageComponent(value)));
+    restore();
+    assert.deepEqual(children[3].render(500), [], "folding is independent of render order");
+    assert.match(plain(), /×4/);
+    for (const width of [20, 30, 80, 120]) {
+      const rows = children[0].render(width).map(stripTerminalSequences);
+      assert.ok(rows.every((line) => visibleWidth(line) <= width), `${mode}: width ${width}`);
+      assert.match(rows.join("\n"), /×4/);
+    }
+    await commands.get("pretty-tui").handler("full", commandContext);
+    for (const id of anyRouterRequestIds) assert.ok(plain().includes(id));
+    assert.ok(!plain().includes("×4"));
+    await commands.get("pretty-tui").handler(mode, commandContext);
+    restore();
+    assert.match(plain(), /×4/, "restored history folds identically");
+    assert.equal(JSON.stringify(messages), before);
+
+    for (const [label, changed, extra] of [
+      ["model in body", anyRouterErrors[1].replace("gpt-6-astra", "gpt-6-other")],
+      ["HTTP status", anyRouterErrors[1].replace("(500)", "(429)")],
+      ["error type", anyRouterErrors[1].replace("new_api_error", "authentication_error")],
+      ["error code", anyRouterErrors[1].replace("get_channel_failed", "invalid_api_key")],
+      ["reason", anyRouterErrors[1].replace("负载已经达到上限", "凭证已经过期")],
+      ["scope provider", anyRouterErrors[1], { provider: "different-provider" }],
+      ["scope model", anyRouterErrors[1], { model: "different-model" }],
+      ["scope API", anyRouterErrors[1], { api: "anthropic-messages" }],
+      ["mixed response", anyRouterErrors[1], { content: [{ type: "text", text: "Partial answer" }] }],
+    ]) {
+      children.splice(0, children.length,
+        new AssistantMessageComponent(message(anyRouterErrors[0], 0)),
+        new AssistantMessageComponent(message(changed, 1, extra)));
+      assert.equal((plain().match(/✕ Error/g) ?? []).length, 2, `${mode}: ${label} stays separate`);
+      assert.ok(!plain().includes("×2"));
+    }
+
+    for (const [first, second, expected] of [
+      ["Failed (request id: req_12345678)", "Failed (request id: req_87654321)", 1],
+      ['Failed {"request_id":"12345678"}', 'Failed {"request_id":"87654321"}', 1],
+      ["Failed [traceId=trace_12345678] [correlation-id=cor_12345678]",
+        "Failed [traceId=trace_87654321] [correlation-id=cor_87654321]", 1],
+      ["Failed X-Request-ID: 12345678", "Failed X-Request-ID: 87654321", 1],
+      ["Failed (request id: permissiondenied)", "Failed (request id: authenticationfailed)", 2],
+      ["Failed (request id: 1234)", "Failed (request id: 5678)", 2],
+      ["Failed [job_id=job_12345678]", "Failed [job_id=job_87654321]", 2],
+      ["Expected revision 0123456789abcdef", "Expected revision fedcba9876543210", 2],
+      ['Failed {"code":"0123456789abcdef"}', 'Failed {"code":"fedcba9876543210"}', 2],
+      ["Failed /tmp/0123456789abcdef.log", "Failed /tmp/fedcba9876543210.log", 2],
+      ["Failed quota 12345678", "Failed quota 87654321", 2],
+      ["Failed (request id: req_12345678); limit=100", "Failed (request id: req_87654321); limit=200", 2],
+      ["Failed (request id: req_12345678)", "Failed (request id: <id>)", 2],
+    ]) {
+      children.length = 0;
+      show(first); show(second);
+      assert.equal((plain().match(/✕ Error/g) ?? []).length, expected, `${mode}: ${first}`);
+      assert.ok(plain().includes(first));
+    }
+    restore();
+    children.splice(2, 0, new Text("A transcript boundary", 0, 0));
+    assert.equal((plain().match(/✕ Error/g) ?? []).length, 2);
+    assert.equal((plain().match(/×2/g) ?? []).length, 2);
+    assert.ok(!plain().includes("×4"));
   }
   await commands.get("pretty-tui").handler("clean", commandContext);
 }
@@ -3576,6 +3674,10 @@ for (const key of [...protoPatchKeys, ...symbolPatchKeys]) {
     const tool = new ToolExecutionComponent(name, `compact-panel-${name}`, args, undefined, tools.get(name), { requestRender() {} }, process.cwd());
     tool.updateResult({ content: [{ type: "text", text: output }], details, isError: false, durationMs: 1200 });
     components.push(tool);
+    const stableRows = tool.render(100);
+    assert.equal(tool.render(100), stableRows, `${name}: settled panel reuses rows`);
+    tool.invalidate();
+    assert.notEqual(tool.render(100), stableRows, `${name}: invalidation rebuilds the panel`);
     const collapsed = render(tool);
     assert.ok(collapsed.some((line) => line.trimStart().startsWith(`╭─ ${name}`)));
     assert.ok(collapsed.some((line) => line.includes(`${name} ▸`)), "collapsed title indicates expansion");
@@ -3601,6 +3703,9 @@ for (const key of [...protoPatchKeys, ...symbolPatchKeys]) {
     assert.ok(!render(tool).join("\n").includes("PRIVATE_"));
     for (const width of [8, 12, 40]) assert.ok(render(tool, width).every((line) => visibleWidth(line) <= width));
   }
+  const updated = components[0];
+  updated.updateResult({ content: [{ type: "text", text: "NEW_RESULT_AFTER_CACHE" }], isError: true });
+  assert.match(render(updated).join("\n"), /NEW_RESULT_AFTER_CACHE/);
   const longCommand = 'rg -n "accent" extensions/full-frame.ts extensions/tool-presentation.ts; rg -n "title|accent|success" tests/regression.mjs | tail -12';
   const wrappedBash = new ToolExecutionComponent("bash", "compact-wrapped-bash", { command: longCommand }, undefined, tools.get("bash"), { requestRender() {} }, process.cwd());
   wrappedBash.updateResult({ content: [{ type: "text", text: "Done" }], isError: false });

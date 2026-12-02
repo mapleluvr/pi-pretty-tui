@@ -15,7 +15,7 @@
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
-    "test": "npm run typecheck && node tests/regression.mjs && node tests/coexistence.mjs"
+    "test": "npm run typecheck && node --test tests/error-template.test.mjs && node tests/regression.mjs && node tests/coexistence.mjs && node tests/error-folding-host.mjs"
   },
   "keywords": [
     "pi-package",
@@ -26,6 +26,7 @@
   ],
   "files": [
     "extensions",
+    "docs/error-folding.md",
     "assets",
     "README.md",
     "README.zh-CN.md",

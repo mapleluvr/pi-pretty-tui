@@ -29,7 +29,7 @@ pi-pretty-tui 只注册渲染器，不替换工具实现。提供 `bash` 等内�
 
 点击 `Running(...)` 或 `Done(...)` 行，可以保留父级并展开其下方的工具、已完成的 `● thought` 和扩展更新。点击单个工具或思考子项可在保留摘要的同时展开嵌套详情。每棵展开的树末尾都有 `└─ [↑ Collapse]`，无需滚回父级即可只折叠当前分组；再次点击父级也可以折叠。clean 模式下，`Ctrl+O` 只提示使用这些局部展开入口，不会展开或收起内容；full 和 compact 模式保留 Pi 原生的工具输出全局展开行为。第三方替换的 `grep`、`find`（如 FFF）也使用紧凑的树节点，展开子项时仍可查看原生详情。紧凑工具名使用 `text` 加粗，参数使用 `muted`，运行中工具圆点使用 `dim`，成功/失败圆点保留对应主题色。思考圆点使用 `mdLink`，标题使用 `text` 加粗，详情正文使用 `muted`。工具名称会原样使用定义中的 `label`，没有 `label` 时回退到原始 `name`；pi-pretty-tui 不再重命名或转换大小写。
 
-clean 和 compact 中，扩展调用 `ctx.ui.notify(message, "info")`（或省略 type）使用相同展示：clean 加入当前 thought/tool 活动组，compact 独立显示。warning 和 error 保持独立，使用 `⚠` 和 `✕` 并形成硬边界；工具失败归属于对应工具详情。full 将 info、warning、error 的投递委托给 Pi 原始方法，保留其文案、每次独立出现及状态行为。
+clean 和 compact 中，扩展调用 `ctx.ui.notify(message, "info")`（或省略 type）使用相同展示：clean 加入当前 thought/tool 活动组，compact 独立显示。warning 和 error 保持独立，使用 `⚠` 和 `✕` 并形成硬边界；工具失败归属于对应工具详情。full 沿用 Pi 原生的 info、warning 投递行为，错误逐次显示。
 
 在 clean 模式下，Pi 原生的 cache miss 提示以黄色 `⚠` 子节点加入产生该次缓存未命中的 assistant 消息所属的 thought/tool 活动组，随组折叠与展开，并且不会打断后续工具调用。如果该消息没有关联的工作（例如只输出正文的最终回答），提示保持独立。是否显示提示，以及 token 数、成本、模型切换和空闲时长等文案仍由 Pi 决定；接管的是 `addCacheMissNotice()` 入口，不匹配文本。历史提示在重建时重新推导，不额外写入会话记录。full 和 compact 使用相同的警告展示，独立显示，不包裹活动组。
 
@@ -43,7 +43,15 @@ clean 和 compact 中，Pi 内部直接调用 `showStatus()` 产生的反馈属�
 
 ## 错误展示
 
-clean 和 compact 模式下，独立错误保留原始标题和完整内容，以紧凑的 `✕ Error · 原因` 展示。相邻错误按来源类型、标题及正文的稳定前后缀进行保守模糊匹配：周围文本必须完全一致，独立的长随机 ID（16–128 位且含字母的十六进制串，或 UUID）可以不同。不绑定供应商或字段名，适用于 trace/request/correlation ID，也支持一条错误中多个 ID 同时变化；短错误码、纯数字值及 `msg_...` / `rs_...` 等带前缀的消息标识仍要求一致。匹配后保留第一条完整原文，并使用暗色 `×2` / `×3` 标识次数；运行 `/pretty-tui full` 可查看每次错误及各自的原始 ID。其他 transcript 组件会打断计数；包含思考、工具或可见回答的错误不参与合并。合并仅影响 UI，不删除或修改会话记录及原始消息组件。长错误完整换行，不增加预览截断；full 保留原生 assistant 错误文案及每次独立出现，不将它们合并为重复计数。
+clean 和 compact 模式下，独立错误以紧凑的 `✕ Error · 原因` 展示。相邻短错误使用确定性的模板指纹：来源类型和标题相同，assistant 错误还要求消息中的 provider、model、API 相同；正文中只有明确标注的 request / trace / correlation ID 可以不同，其余文字、字段名、空白、标点和字段顺序保持精确匹配。
+
+支持 `request id`、`request_id`、`request-id`、`requestId`，以及相同形式的 trace / correlation ID 和 `X-Request-ID` 等标签；标签识别忽略大小写，但原始标签本身仍参与精确比较。值必须是完整的 8–128 字符 token，以 ASCII 字母或数字开头，仅含 ASCII 字母、数字、`_` 或 `-`，且至少含一位数字。这覆盖 AnyRouter 的长字母数字 request ID、带前缀的追踪 ID、长数字 ID、十六进制 ID 和通常的 UUID；一条错误中可以有多个这样的字段。标签通过 `:` / `=` 引入值，也支持 JSON 引号。未标注的长 hex / UUID、`job_id` 等未知字段，以及普通模型、路径、revision、额度、错误码和 `msg_...` / `rs_...` 标识保持原样比较。
+
+匹配后显示第一条错误，以暗色 `×2` / `×3` 标识总次数。其他 transcript 组件会打断计数，包含思考、工具或可见回答的错误保持独立。超过 2,048 个 UTF-16 代码单元的错误只在原文完全相同时合并。full 逐次显示错误。
+
+三个模式都只取错误原文的前 2,048 个 UTF-16 代码单元，最多显示六行，包含需要时显示的省略提示。Assistant 已生成的回答照常显示。`/pretty-tui save-error` 将最近一次错误原文写入临时文件，`/pretty-tui save-error 2` 导出倒数第二次，计数包含已折叠的重试。会话里的错误原文仍可读取。已完成的工具卡片和活动摘要会复用上一次渲染的行。
+
+本 checkout 的设计与验证记录见 [错误模板合并方案](docs/error-folding.md)。
 
 ## Codemode 与嵌套工具
 

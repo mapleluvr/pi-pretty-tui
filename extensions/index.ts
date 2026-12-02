@@ -1,3 +1,5 @@
+import { errorTemplateKey } from "./error-template.js";
+import { ERROR_PREVIEW_MAX_CHARS, renderErrorPreview } from "./error-preview.js";
 import { isNativeImageRow } from "./ansi-style.js";
 import { cardMargin, cardBackground, frameNativeRows, nativeFrameWidth } from "./full-frame.js";
 import { ThoughtPresentation } from "./thought-presentation.js";
@@ -42,6 +44,8 @@ import {
   getOsc8LinkAtColumn,
 } from "@earendil-works/pi-tui";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   ActivityTimeline,
@@ -77,24 +81,6 @@ const loadConfig = (path: string): PrettyTuiConfig => {
   }
 };
 
-/** Stable text affixes around opaque IDs, without fuzzy similarity chaining. */
-const errorAffixKey = (text: string): string => {
-  const parts: (string | ["hex" | "uuid"])[] = [];
-  let cursor = 0;
-  // Whole tokens only: keep semantic identifiers such as msg_<hex> and
-  // rs_<hex>, short codes, ordinary words, and numeric quantities exact.
-  const opaqueId = /(?<![\w-])(?:[\da-f]{8}-[\da-f]{4}-[\da-f]{4}-[\da-f]{4}-[\da-f]{12}|[\da-f]{16,128})(?![\w-])/giu;
-  for (const match of text.matchAll(opaqueId)) {
-    const kind = match[0].includes("-") ? "uuid" : "hex";
-    if (kind === "hex" && !/[a-f]/iu.test(match[0])) continue;
-    parts.push(text.slice(cursor, match.index), [kind]);
-    cursor = match.index + match[0].length;
-  }
-  parts.push(text.slice(cursor));
-  // Typed slots cannot collide with a literal placeholder in an error.
-  return JSON.stringify(parts);
-};
-
 /** Polished user messages, tool calls, and list rendering for Pi's TUI. */
 export default function prettyTui(pi: ExtensionAPI) {
   const cwd = process.cwd();
@@ -116,37 +102,90 @@ export default function prettyTui(pi: ExtensionAPI) {
   let currentTui: any;
   let currentPromptEditor: any;
   let errorChatContainer: any;
-  const runtimeErrorDescriptors = new WeakMap<object, { source: string; title: string; content: string }>();
-  const errorDescriptor = (component: any) => {
+  type ErrorDescriptor = { source: string; raw: string; title: string; contentOffset: number; template?: string };
+  const runtimeErrorDescriptors = new WeakMap<object, ErrorDescriptor & { native: boolean; stack?: string }>();
+  const assistantErrorDescriptors = new WeakMap<object, ErrorDescriptor | null>();
+  const assistantErrorText = (message: any): string | undefined =>
+    message?.stopReason === "error" ? String(message.errorMessage || "Unknown error") : undefined;
+  const assistantLastMessage = (component: AssistantMessageComponent) => (component as any).lastMessage;
+  const errorDescriptor = (component: Component | undefined): ErrorDescriptor | undefined => {
+    if (!component) return undefined;
     const runtime = runtimeErrorDescriptors.get(component);
-    if (runtime) return runtime;
+    if (runtime) return runtime.native || runtime.stack !== undefined ? undefined : runtime;
     if (!(component instanceof AssistantMessageComponent)) return undefined;
-    const message = (component as any).lastMessage;
-    if (message?.stopReason !== "error" || (message.content ?? []).some((item: any) =>
-      item.type === "toolCall" || item.type === "thinking" || item.type === "text" && item.text?.length)) return undefined;
-    return { source: "assistant:error", title: "Error", content: String(message.errorMessage ?? "") };
+    const cached = assistantErrorDescriptors.get(component);
+    if (cached !== undefined) return cached ?? undefined;
+    const message = assistantLastMessage(component);
+    const raw = assistantErrorText(message);
+    const descriptor = raw !== undefined && !(message.content ?? []).some((item: any) =>
+      item.type === "toolCall" || item.type === "thinking" || item.type === "text" && item.text?.length)
+      ? {
+        source: JSON.stringify(["assistant:error", message.provider ?? null, message.model ?? null, message.api ?? null]),
+        title: "Error", raw, contentOffset: 0,
+      }
+      : null;
+    assistantErrorDescriptors.set(component, descriptor);
+    return descriptor ?? undefined;
   };
-  const errorRun = (component: any) => {
-    const children: any[] = errorChatContainer?.children ?? [];
-    const index = children.indexOf(component);
-    const descriptor = errorDescriptor(component);
-    const key = descriptor && errorAffixKey(descriptor.content);
-    const same = (other: any) => {
-      const value = errorDescriptor(other);
-      return descriptor && value && value.source === descriptor.source &&
-        value.title === descriptor.title && errorAffixKey(value.content) === key;
-    };
-    if (index < 0 || !descriptor) return { hidden: false, count: 1, compact: false };
-    // Only the visible run head needs a count; hidden retries must not rescan
-    // the whole suffix and repeatedly fingerprint every later error.
-    const hidden = index > 0 && Boolean(same(children[index - 1]));
-    let count = 1;
-    if (!hidden) {
-      while (index + count < children.length && same(children[index + count])) count++;
+  const adjacentErrorMatches = new WeakMap<ErrorDescriptor, { previous: ErrorDescriptor; equal: boolean }>();
+  const sameError = (previous?: ErrorDescriptor, next?: ErrorDescriptor) => {
+    if (!previous || !next || previous.source !== next.source || previous.title !== next.title) return false;
+    const cached = adjacentErrorMatches.get(next);
+    if (cached?.previous === previous) return cached.equal;
+    // Oversized bodies stay out of the regex and template allocation. Only
+    // exact copies can merge, so a change past the preview still breaks a run.
+    let equal = previous.raw === next.raw;
+    if (!equal && previous.raw.length <= ERROR_PREVIEW_MAX_CHARS && next.raw.length <= ERROR_PREVIEW_MAX_CHARS) {
+      previous.template ??= errorTemplateKey(previous.raw.slice(previous.contentOffset));
+      next.template ??= errorTemplateKey(next.raw.slice(next.contentOffset));
+      equal = previous.template === next.template;
     }
-    return { hidden, count,
-      compact: index > 0 && Boolean(errorDescriptor(children[index - 1])) };
+    adjacentErrorMatches.set(next, { previous, equal });
+    return equal;
   };
+  let indexedChildren: Component[] | undefined;
+  let indexedLength = 0;
+  let indexedTail: Component | undefined;
+  let errorChildPositions = new WeakMap<Component, number>();
+  const errorChildIndex = (children: Component[], component: Component) => {
+    if (indexedChildren !== children || children.length < indexedLength || children[indexedLength - 1] !== indexedTail) {
+      indexedChildren = children;
+      indexedLength = 0;
+      errorChildPositions = new WeakMap();
+    }
+    for (; indexedLength < children.length; indexedLength++) errorChildPositions.set(children[indexedLength], indexedLength);
+    indexedTail = children[indexedLength - 1];
+    const position = errorChildPositions.get(component);
+    if (position !== undefined && children[position] === component) return position;
+    // Some hosts splice entries in place instead of appending or rebuilding.
+    const index = children.indexOf(component);
+    if (index >= 0) errorChildPositions.set(component, index);
+    return index;
+  };
+  const unfoldedError = { hidden: false, count: 1, compact: false };
+  const errorRun = (component: Component) => {
+    const descriptor = errorDescriptor(component);
+    if (!descriptor || !errorChatContainer?.children) return unfoldedError;
+    const children: Component[] = errorChatContainer.children;
+    const index = errorChildIndex(children, component);
+    if (index < 0) return unfoldedError;
+    const previous = errorDescriptor(children[index - 1]);
+    if (sameError(previous, descriptor)) return { hidden: true, count: 1, compact: true };
+    let count = 1;
+    let last = descriptor;
+    for (let i = index + 1; i < children.length; i++) {
+      const next = errorDescriptor(children[i]);
+      if (!next || !sameError(last, next)) break;
+      last = next;
+      count++;
+    }
+    return { hidden: false, count, compact: Boolean(previous) };
+  };
+  const emptyRows: string[] = [];
+  type ErrorFormat = Parameters<typeof renderErrorPreview>[3];
+  const errorPreviewCache = new WeakMap<object, {
+    raw: string; width: number; theme: unknown; format: ErrorFormat; count: number; compact: boolean; padding: number; rows: string[];
+  }>();
   const runningColor = (theme: any, text: string): string =>
     typeof currentPromptEditor?.borderColor === "function"
       ? currentPromptEditor.borderColor(text)
@@ -309,7 +348,6 @@ export default function prettyTui(pi: ExtensionAPI) {
   const toolComponents = new Map<string, any>();
   const cleanToolThemes = new Map<string, any>();
   const cleanToolNames = new Map<string, string>();
-  let renderCleanGroupSummary = (_lastToolCallId: string, _width: number): string[] => [];
 
   // Markdown enhancements are active only while pi-pretty-tui renders the main
   // conversation transcript. Plugin overlays also use Pi's Markdown class, so
@@ -381,8 +419,9 @@ export default function prettyTui(pi: ExtensionAPI) {
   let fallbackActivityTheme: any;
   const defaultActivityTheme = () => {
     if (currentExtensionUi?.theme?.fg) return currentExtensionUi.theme;
+    if (fallbackActivityTheme) return fallbackActivityTheme;
     const markdownTheme = getMarkdownTheme();
-    return fallbackActivityTheme ??= {
+    fallbackActivityTheme = {
       fg: (color: string, text: string) => {
         if (color === "accent") return markdownTheme.listBullet(text);
         if (color === "mdHeading") return markdownTheme.heading(text);
@@ -401,6 +440,7 @@ export default function prettyTui(pi: ExtensionAPI) {
       bold: markdownTheme.bold,
       italic: markdownTheme.italic,
     };
+    return fallbackActivityTheme;
   };
 
   const activityGroupTheme = (group: ActivityGroup): any => {
@@ -604,30 +644,28 @@ export default function prettyTui(pi: ExtensionAPI) {
     );
   };
 
-  const renderStandaloneError = (member: ActivityMember, width: number, component?: any): string[] => {
-    const run = component && renderMode !== "full" ? errorRun(component) : { hidden: false, count: 1, compact: false };
-    if (run.hidden) return [];
+  const renderStandaloneError = (
+    component: Component,
+    raw: string,
+    width: number,
+    format: ErrorFormat,
+    padding = 0,
+  ): string[] => {
+    const run = renderMode === "full" || format === "native" ? unfoldedError : errorRun(component);
+    if (run.hidden) return emptyRows;
     const theme = defaultActivityTheme();
-    const style = activityUpdateStyle(member, theme);
-    const original = component ? errorDescriptor(component) : undefined;
-    const title = stripTerminalSequences(original?.title ?? member.updateTitle ?? "Error");
-    const content = stripTerminalSequences(original?.content || member.updateContent || "");
-    const heading = style.icon + style.title(title);
-    const prefix = heading + (content ? theme.fg("dim", " · ") : "");
-    const text = prefix + theme.fg("muted", content) + (run.count > 1 ? theme.fg("dim", ` ×${run.count}`) : "");
-    // Wrap rather than truncate; all original detail lines remain accessible.
-    const continuation = " ".repeat(Math.min(visibleWidth(prefix), Math.max(0, Math.floor(width / 3))));
-    const rows: string[] = [];
-    for (const line of text.split("\n")) {
-      const wrapped = wrapTextWithAnsi(line, Math.max(1, width - visibleWidth(continuation)));
-      rows.push(...wrapped.map((row, index) => (rows.length || index ? continuation : "") + row));
-    }
-    return [...(run.compact ? [] : [""]), ...rows.map((line) => truncateToWidth(line, Math.max(1, width), ""))];
+    const { count, compact } = run;
+    const cached = errorPreviewCache.get(component);
+    if (cached?.width === width && cached.raw === raw && cached.theme === theme && cached.format === format &&
+        cached.count === count && cached.compact === compact && cached.padding === padding) return cached.rows;
+    const rows = renderErrorPreview(raw, width, theme, format, count, compact, padding);
+    errorPreviewCache.set(component, { raw, width, theme, format, count, compact, padding, rows });
+    return rows;
   };
 
   const renderPendingActivityUpdate = (member: ActivityMember, width: number, component?: any): string[] => {
-    if (member.updateSeverity === "error" && member.updateTitle !== "Response truncated") {
-      return renderStandaloneError(member, width, component);
+    if (component && member.updateSeverity === "error" && member.updateTitle === "Error") {
+      return renderStandaloneError(component, assistantErrorText(component.lastMessage) ?? "Unknown error", width, "assistant");
     }
     const theme = defaultActivityTheme();
     const title = truncateToWidth(member.updateTitle ?? "Update", Math.max(1, width - 2), "…");
@@ -700,6 +738,7 @@ export default function prettyTui(pi: ExtensionAPI) {
         { value: "full", label: "full", description: "Full tool details and output" },
         { value: "compact", label: "compact", description: "Concise summaries for all built-in tools" },
         { value: "clean", label: "clean", description: "Group supported tools into Running/Done status" },
+        { value: "save-error", label: "save-error", description: "Save the latest full error text to a local file" },
         { value: "status", label: "status", description: "Show the current mode" },
       ];
       const filtered = items.filter((item) => item.value.startsWith(prefix.trim().toLowerCase()));
@@ -738,6 +777,36 @@ export default function prettyTui(pi: ExtensionAPI) {
         );
         return;
       }
+      if (requested === "save-error" || requested.startsWith("save-error ")) {
+        const match = /^save-error(?: +([1-9]\d*))?$/.exec(requested);
+        const n = Number(match?.[1] ?? 1);
+        if (!match || !Number.isSafeInteger(n)) {
+          ctx.ui.notify("Usage: /pretty-tui save-error [positive error number]", "warning");
+          return;
+        }
+        const children: Component[] = errorChatContainer?.children ?? [];
+        let remaining = n;
+        for (let i = children.length - 1; i >= 0; i--) {
+          const child = children[i];
+          const runtime = runtimeErrorDescriptors.get(child);
+          const raw = runtime?.raw ?? (child instanceof AssistantMessageComponent
+            ? assistantErrorText(assistantLastMessage(child)) : undefined);
+          if (raw === undefined || --remaining > 0) continue;
+          try {
+            const directory = await mkdtemp(join(tmpdir(), "pi-pretty-error-"));
+            const path = join(directory, "error.txt");
+            const text = runtime?.stack ? `${raw}\n${runtime.stack}` : raw;
+            await writeFile(path, text, { encoding: "utf8", mode: 0o600 });
+            ctx.ui.notify(`Saved full error to ${path}`, "info");
+          } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            ctx.ui.notify(`Could not save error: ${message}`, "error");
+          }
+          return;
+        }
+        ctx.ui.notify("No matching error in this transcript", "warning");
+        return;
+      }
       if (requested === "enable" || requested === "disable") {
         const enabled = requested === "enable";
         try {
@@ -761,7 +830,7 @@ export default function prettyTui(pi: ExtensionAPI) {
         }
       }
       if (requested !== "full" && requested !== "compact" && requested !== "clean") {
-        ctx.ui.notify("Usage: /pretty-tui [enable|disable|full|compact|clean|status]", "error");
+        ctx.ui.notify("Usage: /pretty-tui [enable|disable|full|compact|clean|status|save-error [n]]", "error");
         return;
       }
 
@@ -1289,7 +1358,8 @@ export default function prettyTui(pi: ExtensionAPI) {
         : stopReason === "aborted"
           ? "Operation aborted"
           : "Error";
-      const content = String(message?.errorMessage ?? "").trim() ||
+      const error = String(message?.errorMessage ?? "");
+      const content = stopReason === "error" ? "" : error.trim() ||
         (stopReason === "length" ? "Response was truncated before completion." : "Unknown error");
       activityTimeline.boundary();
       const member = activityTimeline.addPendingUpdate(key, title, content, true, severity);
@@ -1317,10 +1387,18 @@ export default function prettyTui(pi: ExtensionAPI) {
       if (renderMode === "full") fullThinkingVisibility.set(this, !hide);
       return originalSetHideThinkingBlock.call(this, hide);
     };
-    const panelAssistantViews = new WeakMap<object, { rows: Map<number, { sourceY: number; inset: number }>; width: number; height: number }>();
+    const panelAssistantViews = new WeakMap<object, {
+      rows: Map<number, { sourceY: number; inset: number }>;
+      width: number; height: number; outerWidth: number; mode: PrettyTuiMode; theme: unknown;
+      nativeLines: string[]; lines: string[];
+    }>();
     const renderPanelAssistant = function (this: any, width: number): string[] {
       const innerWidth = nativeFrameWidth(width);
-      const nativeLines = originalRender.call(this, innerWidth);
+      const nativeLines: string[] = originalRender.call(this, innerWidth);
+      const theme = defaultActivityTheme();
+      const cached = panelAssistantViews.get(this);
+      if (!this.isStreaming && cached?.nativeLines === nativeLines && cached.outerWidth === width &&
+          cached.mode === renderMode && cached.theme === theme) return cached.lines;
       const rows = new Map<number, { sourceY: number; inset: number }>();
       const thoughtRows = new Set<number>();
       const output: string[] = [];
@@ -1358,12 +1436,12 @@ export default function prettyTui(pi: ExtensionAPI) {
           const runIndex = thoughtRun;
           const hidden = isThought && (this.thinkingVisibilityOverrides.get(thoughtRun++) ?? this.hideThinkingBlock);
           const source = renderMode === "compact" && hidden
-            ? [defaultActivityTheme().fg("thinkingText", truncateToWidth(previews[runIndex] ?? "", innerWidth, "…"))]
+            ? [theme.fg("thinkingText", truncateToWidth(previews[runIndex] ?? "", innerWidth, "…"))]
             : nativeLines.slice(sourceY, sourceY + height);
           const role = isThought ? "mdLink" : "text";
           const baseLabel = isThought ? this.isStreaming ? "thinking" : "thought" : "Assistant";
           const label = isThought && renderMode === "compact" ? `${baseLabel} ${hidden ? "▸" : "▾"}` : baseLabel;
-          const frame = frameNativeRows(label, source, width, defaultActivityTheme(), undefined, child, role, "", role);
+          const frame = frameNativeRows(label, source, width, theme, undefined, child, role, "", role);
           for (const [y, nativeY] of frame.sourceRows) {
             rows.set(output.length + y, { sourceY: sourceY + nativeY, inset: frame.inset });
             if (isThought) thoughtRows.add(output.length + y);
@@ -1380,18 +1458,18 @@ export default function prettyTui(pi: ExtensionAPI) {
           sourceY += childLines.length;
         }
       }
-      if (renderMode === "compact") {
-        const terminal = assistantTerminalUpdate(this[originalMessageKey] ?? this.lastMessage);
-        if (terminal) output.push(...renderPendingActivityUpdate(terminal, width, this));
-      }
-      panelAssistantViews.set(this, { rows, width: innerWidth, height: nativeLines.length });
-      mouseClickHitTests.set(this, (event) => thoughtRows.has(event.y));
-      return renderMode === "compact" && width < 8
+      const lines = renderMode === "compact" && width < 8
         ? output.map((line) => isNativeImageRow(line) ? line : truncateToWidth(line, Math.max(1, width), "")) : output;
+      panelAssistantViews.set(this, { rows, width: innerWidth, height: nativeLines.length,
+        outerWidth: width, mode: renderMode, theme, nativeLines, lines });
+      mouseClickHitTests.set(this, (event) => thoughtRows.has(event.y));
+      return lines;
     };
 
     const patchedUpdateContent = function (this: any, message: any, isStreaming = this.isStreaming) {
       this[originalMessageKey] = message;
+      assistantErrorDescriptors.delete(this);
+      panelAssistantViews.delete(this);
       this[renderedModeKey] = renderMode;
       this[renderedExpansionKey] = cleanToolsExpanded;
       this.lastMessage = message;
@@ -1399,8 +1477,17 @@ export default function prettyTui(pi: ExtensionAPI) {
         this.hideThinkingBlock = renderMode === "full"
           ? !(fullThinkingVisibility.get(this) ?? !fullThinkingHidden)
           : !(explicitThinkingVisibility.get(this) ?? !compactThinkingHidden);
-        originalUpdateContent.call(this, renderMode === "compact" && assistantTerminalState(message)
+        const error = assistantErrorText(message);
+        const showSharedTerminal = error !== undefined || renderMode === "compact" && assistantTerminalState(message);
+        originalUpdateContent.call(this, showSharedTerminal
           ? { ...message, errorMessage: undefined, stopReason: "stop" } : message, isStreaming);
+        if (renderMode === "full" && error !== undefined && !this.hasToolCalls) {
+          // Keep the bounded error inside Pi's native message and OSC 133 zone.
+          this.contentContainer.addChild({
+            render: (width: number) => renderStandaloneError(this, error, width, "native", this.outputPad ?? 1),
+            invalidate() {},
+          });
+        }
         this.lastMessage = message;
         if (eligibleThinking(message)) thinkingComponents.set(assistantMessageKey(message), this);
         return;
@@ -1439,7 +1526,12 @@ export default function prettyTui(pi: ExtensionAPI) {
       ) {
         patchedUpdateContent.call(this, message, this.isStreaming);
       }
-      if (renderMode !== "clean") return renderPanelAssistant.call(this, width);
+      if (renderMode !== "clean") {
+        const lines = renderPanelAssistant.call(this, width);
+        const terminal = renderMode === "compact" ? assistantTerminalUpdate(message) : undefined;
+        const alert = terminal && renderPendingActivityUpdate(terminal, width, this);
+        return alert?.length ? [...lines, ...alert] : lines;
+      }
       const terminalMember = assistantTerminalUpdate(message);
       if (!eligibleThinking(message)) {
         if (!terminalMember) return originalRender.call(this, width);
@@ -1470,7 +1562,7 @@ export default function prettyTui(pi: ExtensionAPI) {
       // Native errors are filtered above; append the shared alert exactly once
       // while preserving any partial visible answer outside the thought block.
       const terminalLines = terminalMember
-        ? renderPendingActivityUpdate(terminalMember, width)
+        ? renderPendingActivityUpdate(terminalMember, width, this)
         : [];
       const appendTail = (activityLines: string[]) => {
         mouseClickHitTests.set(this, (event) => renderMode === "clean" &&
@@ -1695,22 +1787,45 @@ export default function prettyTui(pi: ExtensionAPI) {
     ];
   };
 
+  const appendRuntimeError = (mode: any, raw: string, stack?: string): boolean => {
+    if (!mode.chatContainer?.addChild) return false;
+    const native = renderMode === "full";
+    if (!native) closeCleanAtStandaloneAlert();
+    const limited = raw.length > ERROR_PREVIEW_MAX_CHARS;
+    const titleEnd = limited ? -1 : raw.indexOf("\n");
+    const title = limited ? "" : (titleEnd < 0 ? raw : raw.slice(0, titleEnd)) || "Error";
+    const contentOffset = titleEnd < 0 ? raw.length : titleEnd + 1;
+    // Keep the raw stack by reference. Strip its duplicate heading for display
+    // only when we can find that heading within the preview budget.
+    let preview = raw;
+    if (stack && !limited) {
+      const stackPrefix = stack.slice(0, ERROR_PREVIEW_MAX_CHARS);
+      const stackStart = stackPrefix.indexOf("\n");
+      if (stackStart >= 0) preview += `\n${stack.slice(stackStart + 1, stackStart + 2 + ERROR_PREVIEW_MAX_CHARS)}`;
+      else if (stack.length > stackPrefix.length) preview += `\n${stackPrefix}`;
+    }
+    const component: Component = {
+      render: (width) => renderStandaloneError(component, preview, width, native ? "native" : "runtime", mode.outputPad ?? 1),
+      invalidate() {},
+    };
+    runtimeErrorDescriptors.set(component, { source: stack ? "runtime:extension-error" : "runtime:error", title, raw, contentOffset, native, stack });
+    errorChatContainer = mode.chatContainer;
+    mode.chatContainer.addChild(component);
+    mode.ui?.requestRender?.();
+    return true;
+  };
+
   const appendRuntimeActivityUpdate = (
     mode: any,
     message: string,
-    severity: ActivitySeverity,
+    severity: "warning" | "info",
   ): boolean => {
     const [firstLine, ...remainingLines] = String(message).split("\n");
-    const fallbackTitle = severity === "warning"
-      ? "Warning"
-      : severity === "error"
-        ? "Error"
-        : "Info";
+    const fallbackTitle = severity === "warning" ? "Warning" : "Info";
     const title = firstLine || fallbackTitle;
     const content = remainingLines.join("\n");
-    // Warnings and errors are standalone hard boundaries; only ordinary notices
-    // join the work in progress.
-    const standalone = severity === "warning" || severity === "error";
+    // Warnings are standalone hard boundaries; ordinary notices join work.
+    const standalone = severity === "warning";
     const updateKey = `runtime:${severity}:${++activityUpdateSequence}`;
     if (standalone) closeCleanAtStandaloneAlert();
     const existingGroup = activityTimeline.currentGroup();
@@ -1727,9 +1842,6 @@ export default function prettyTui(pi: ExtensionAPI) {
       invalidate() {},
       handleMouse: (event: any) => handleActivityUpdateMouse(group, member, event),
     } as Component;
-    if (severity === "error") runtimeErrorDescriptors.set(component, {
-      source: "runtime:error", title, content,
-    });
     errorChatContainer = mode.chatContainer;
     activityUpdateComponents.set(member.id, component);
     mode.chatContainer.addChild(component);
@@ -1749,6 +1861,7 @@ export default function prettyTui(pi: ExtensionAPI) {
     const originalShowStatus = interactiveModePrototype.showStatus;
     const originalShowWarning = interactiveModePrototype.showWarning;
     const originalShowError = interactiveModePrototype.showError;
+    const originalShowExtensionError = interactiveModePrototype.showExtensionError;
     const originalAddCacheMissNotice = interactiveModePrototype.addCacheMissNotice;
     const originalMaybeShowCacheMissNotice = interactiveModePrototype.maybeShowCacheMissNotice;
     const originalAddMessageToChat = interactiveModePrototype.addMessageToChat;
@@ -1848,8 +1961,9 @@ export default function prettyTui(pi: ExtensionAPI) {
       type?: "info" | "warning" | "error",
     ) {
       const severity: ActivitySeverity = type ?? "info";
-      if (renderMode === "full") return nativeExtensionNotify.call(this, message, severity);
-      if (!appendRuntimeActivityUpdate(this, message, severity)) {
+      if (severity === "error") {
+        if (!appendRuntimeError(this, message)) nativeExtensionNotify.call(this, message, severity);
+      } else if (renderMode === "full" || !appendRuntimeActivityUpdate(this, message, severity)) {
         nativeExtensionNotify.call(this, message, severity);
       }
     };
@@ -1892,9 +2006,12 @@ export default function prettyTui(pi: ExtensionAPI) {
     };
 
     const patchedShowError = function (this: any, message: string) {
-      if (renderMode === "full") return originalShowError.call(this, message);
-      if (!appendRuntimeActivityUpdate(this, message, "error")) {
-        return originalShowError.call(this, message);
+      if (!appendRuntimeError(this, message)) return originalShowError.call(this, message);
+    };
+    const patchedShowExtensionError = function (this: any, extensionPath: string, error: string, stack?: string) {
+      const message = `Extension "${extensionPath}" error: ${error}`;
+      if (!appendRuntimeError(this, message, stack ?? "")) {
+        return originalShowExtensionError.call(this, extensionPath, error, stack);
       }
     };
 
@@ -1925,7 +2042,6 @@ export default function prettyTui(pi: ExtensionAPI) {
       mode: any,
       group: ActivityGroup,
       member: ActivityMember,
-      nativeNodes: Component[] = [],
       after?: Component,
     ): void => {
       const container = mode?.chatContainer;
@@ -1977,7 +2093,7 @@ export default function prettyTui(pi: ExtensionAPI) {
         const group = activityTimeline.groupForMember(member.id);
         if (!group) continue;
         mountActivityUpdate(
-          cacheNoticeHost.current, group, member, [],
+          cacheNoticeHost.current, group, member,
           toolComponents.get(toolCallId),
         );
         refreshActivityGroup(group);
@@ -2045,7 +2161,7 @@ export default function prettyTui(pi: ExtensionAPI) {
       const group = activityTimeline.groupForMember(member.id);
       if (!group) return;
       mountActivityUpdate(
-        this, group, member, nativeNodes,
+        this, group, member,
         anchor?.toolCallId ? toolComponents.get(anchor.toolCallId) : undefined,
       );
       const component = activityUpdateComponents.get(member.id);
@@ -2073,6 +2189,8 @@ export default function prettyTui(pi: ExtensionAPI) {
       patchedShowWarning,
       originalShowError,
       patchedShowError,
+      originalShowExtensionError,
+      patchedShowExtensionError,
       originalAddCacheMissNotice,
       patchedAddCacheMissNotice,
       originalMaybeShowCacheMissNotice,
@@ -2089,6 +2207,7 @@ export default function prettyTui(pi: ExtensionAPI) {
     interactiveModePrototype.showStatus = patchedShowStatus;
     interactiveModePrototype.showWarning = patchedShowWarning;
     interactiveModePrototype.showError = patchedShowError;
+    if (typeof originalShowExtensionError === "function") interactiveModePrototype.showExtensionError = patchedShowExtensionError;
     if (typeof originalAddCacheMissNotice === "function") {
       interactiveModePrototype.addCacheMissNotice = patchedAddCacheMissNotice;
       if (typeof originalMaybeShowCacheMissNotice === "function") {
@@ -2102,6 +2221,9 @@ export default function prettyTui(pi: ExtensionAPI) {
     pi.on("session_shutdown", () => {
       fullscreenTui = false;
       errorChatContainer = undefined;
+      indexedChildren = undefined;
+      indexedTail = undefined;
+      indexedLength = 0;
       currentTui = undefined;
       clearLatestActivityStatus();
       currentExtensionUi = undefined;
@@ -2134,6 +2256,9 @@ export default function prettyTui(pi: ExtensionAPI) {
       if (patch.patchedShowError === interactiveModePrototype.showError) {
         interactiveModePrototype.showError = patch.originalShowError;
       }
+      if (patch.patchedShowExtensionError === interactiveModePrototype.showExtensionError) {
+        interactiveModePrototype.showExtensionError = patch.originalShowExtensionError;
+      }
       if (patch.patchedAddCacheMissNotice === interactiveModePrototype.addCacheMissNotice) {
         interactiveModePrototype.addCacheMissNotice = patch.originalAddCacheMissNotice;
       }
@@ -2153,6 +2278,7 @@ export default function prettyTui(pi: ExtensionAPI) {
         interactiveModePrototype.showStatus === patch.originalShowStatus &&
         interactiveModePrototype.showWarning === patch.originalShowWarning &&
         interactiveModePrototype.showError === patch.originalShowError &&
+        interactiveModePrototype.showExtensionError === patch.originalShowExtensionError &&
         interactiveModePrototype.addCacheMissNotice === patch.originalAddCacheMissNotice &&
         interactiveModePrototype.maybeShowCacheMissNotice === patch.originalMaybeShowCacheMissNotice &&
         interactiveModePrototype.addMessageToChat === patch.originalAddMessageToChat
@@ -3047,14 +3173,25 @@ export default function prettyTui(pi: ExtensionAPI) {
     const originalSetExpanded = toolExecutionPrototype.setExpanded;
     const originalToolRender = toolExecutionPrototype.render;
     const originalToolHandleMouse = toolExecutionPrototype.handleMouse;
+    const originalUpdateDisplay = toolExecutionPrototype.updateDisplay;
     const renderedModeKey = Symbol("pretty-tui.tool-rendered-mode");
     const cleanChildRenderCacheKey = Symbol("pretty-tui.clean-child-render-cache");
-    const standaloneViews = new WeakMap<object, { projection: ToolProjection; offset: number; width: number }>();
-    const projectTool = (owner: any, width: number, theme: any, mode: "compact" | "full") =>
-      renderToolProjection(owner, width, theme, {
-        mode, nested: nestedTools, nestedExpanded: Boolean(owner.expanded), panels: renderMode !== "clean",
-        renderNative: (nativeWidth) => originalToolRender.call(owner, nativeWidth),
-      });
+    const standaloneViews = new WeakMap<object, {
+      projection: ToolProjection; offset: number; width: number; mode: PrettyTuiMode;
+      theme: unknown; nestedVersion?: symbol; nativeLines?: string[]; lines: string[];
+    }>();
+    const patchedUpdateDisplay = function (this: any, ...args: unknown[]) {
+      standaloneViews.delete(this);
+      return originalUpdateDisplay.apply(this, args);
+    };
+    const canReuseToolPanel = (owner: any): boolean =>
+      Boolean(owner.result && !owner.isPartial && !owner.argsPending && !owner.imageComponents?.length);
+    const projectTool = (
+      owner: any, width: number, theme: any, mode: "compact" | "full",
+      renderNative = (nativeWidth: number) => originalToolRender.call(owner, nativeWidth) as string[],
+    ) => renderToolProjection(owner, width, theme, {
+      mode, nested: nestedTools, nestedExpanded: Boolean(owner.expanded), panels: renderMode !== "clean", renderNative,
+    });
     const handleProjectionMouse = (owner: any, projection: ToolProjection, event: any) => {
       const isClick = event.type === "click" && event.button === "left";
       const action = projection.actions.get(event.y);
@@ -3130,27 +3267,51 @@ export default function prettyTui(pi: ExtensionAPI) {
 
       const group = activityTimeline.groupForMember(member.id);
       if (renderMode !== "clean" || !group) {
-        const projection = renderMode !== "clean"
-          ? projectTool(this, width, defaultActivityTheme(), renderMode)
-          : undefined;
+        const theme = defaultActivityTheme();
+        const nestedVersion = renderMode === "compact" ? nestedTools.projectionVersion(this.toolCallId) : undefined;
+        const cached = canReuseToolPanel(this) ? standaloneViews.get(this) : undefined;
+        // Expanded third-party renderers can update independently of the tool.
+        const verifyNative = this.toolDefinition && isThirdPartyTool(this) &&
+          (renderMode === "full" || this.expanded && !nestedVersion);
+        let nativeLines: string[] | undefined;
+        const renderNative = (nativeWidth: number) => {
+          nativeLines ??= originalToolRender.call(this, nativeWidth) as string[];
+          return nativeLines;
+        };
+        if (cached?.width === width && cached.mode === renderMode && cached.theme === theme &&
+            cached.nestedVersion === nestedVersion) {
+          if (!verifyNative) return cached.lines;
+          const rows = renderNative(nativeFrameWidth(width));
+          const previous = cached.nativeLines;
+          if (rows === previous || (rows.length === previous?.length && rows.every((row, i) => row === previous[i]))) {
+            return cached.lines;
+          }
+        }
+        const projection = renderMode === "clean" ? undefined : projectTool(this, width, theme, renderMode, renderNative);
         if (!projection) {
           standaloneViews.delete(this);
           mouseClickHitTests.delete(this);
           return originalToolRender.call(this, width);
         }
         const offset = renderMode === "full" ? 2 : 1;
-        standaloneViews.set(this, { projection, offset, width });
+        const lines = [...Array<string>(offset).fill(""), ...projection.lines];
+        standaloneViews.set(this, {
+          projection, offset, width, mode: renderMode, theme, nestedVersion,
+          nativeLines: verifyNative ? nativeLines : undefined, lines,
+        });
         mouseClickHitTests.set(this, (event) => event.width === width && (
           projection.actions.has(event.y - offset) || projection.toggleRows.has(event.y - offset) ||
           Boolean(projection.sourceRows?.has(event.y - offset))
         ));
-        return [...Array<string>(offset).fill(""), ...projection.lines];
+        return lines;
       }
       standaloneViews.delete(this);
       const position = activityMemberPosition(group, member);
       let renderedHeight = 0;
       let nestedClickActions: Map<number, string> | undefined;
-      const renderedSummaryHeight = position.first ? renderActivityGroupSummary(group, width).length : 0;
+      const revealed = activityGroupRevealed(group);
+      const summary = position.first ? renderActivityGroupSummary(group, width, !revealed) : emptyRows;
+      const renderedSummaryHeight = summary.length;
       mouseClickHitTests.set(this, (event) => {
         if (renderMode !== "clean") return false;
         if (event.width !== width) return false;
@@ -3165,8 +3326,8 @@ export default function prettyTui(pi: ExtensionAPI) {
         if (nestedClickActions) return nestedClickActions.has(contentY);
         return contentY >= 0 && event.y < height - (position.last ? 1 : 0);
       });
-      if (!activityGroupRevealed(group)) {
-        const lines = position.first ? ["", ...renderActivityGroupSummary(group, width, true)] : [];
+      if (!revealed) {
+        const lines = position.first ? ["", ...summary] : emptyRows;
         renderedHeight = lines.length;
         return lines;
       }
@@ -3230,7 +3391,7 @@ export default function prettyTui(pi: ExtensionAPI) {
       }
       const lines = withActivityCollapse(
         group, member, width,
-        position.first ? ["", ...renderActivityGroupSummary(group, width), ...decoratedContent] : decoratedContent,
+        position.first ? ["", ...summary, ...decoratedContent] : decoratedContent,
       );
       renderedHeight = lines.length;
       return lines;
@@ -3307,6 +3468,8 @@ export default function prettyTui(pi: ExtensionAPI) {
       patchedMarkExecutionStarted,
       originalSetExpanded,
       patchedSetExpanded,
+      originalUpdateDisplay,
+      patchedUpdateDisplay,
       originalRender: originalToolRender,
       patchedRender: patchedToolRender,
       originalHandleMouse: originalToolHandleMouse,
@@ -3314,6 +3477,7 @@ export default function prettyTui(pi: ExtensionAPI) {
     };
     toolExecutionPrototype.markExecutionStarted = patchedMarkExecutionStarted;
     toolExecutionPrototype.setExpanded = patchedSetExpanded;
+    toolExecutionPrototype.updateDisplay = patchedUpdateDisplay;
     toolExecutionPrototype.render = patchedToolRender;
     toolExecutionPrototype.handleMouse = patchedToolHandleMouse;
 
@@ -3326,6 +3490,9 @@ export default function prettyTui(pi: ExtensionAPI) {
       if (patch.patchedSetExpanded === toolExecutionPrototype.setExpanded) {
         toolExecutionPrototype.setExpanded = patch.originalSetExpanded;
       }
+      if (patch.patchedUpdateDisplay === toolExecutionPrototype.updateDisplay) {
+        toolExecutionPrototype.updateDisplay = patch.originalUpdateDisplay;
+      }
       if (patch.patchedRender === toolExecutionPrototype.render) {
         toolExecutionPrototype.render = patch.originalRender;
       }
@@ -3335,6 +3502,7 @@ export default function prettyTui(pi: ExtensionAPI) {
       if (
         toolExecutionPrototype.markExecutionStarted === patch.originalMarkExecutionStarted &&
         toolExecutionPrototype.setExpanded === patch.originalSetExpanded &&
+        toolExecutionPrototype.updateDisplay === patch.originalUpdateDisplay &&
         toolExecutionPrototype.render === patch.originalRender &&
         toolExecutionPrototype.handleMouse === patch.originalHandleMouse
       ) {
@@ -3458,103 +3626,47 @@ export default function prettyTui(pi: ExtensionAPI) {
     },
   });
 
-  renderCleanGroupSummary = (lastToolCallId: string, width: number): string[] => {
-    const summaryTheme = cleanThemeForToolCall(lastToolCallId);
-    if (!summaryTheme) return [];
-    const settled = settledSummaries.get(lastToolCallId);
-    if (settled) {
-      return block([summaryRow(
-        summaryTheme,
-        settled.count,
-        settled.failed,
-        settled.thoughtCount,
-        settled.activity,
-      )]).render(width);
-    }
-    if (cleanRun.activeToolCallId === lastToolCallId) {
-      return block([summaryRow(
-        summaryTheme,
-        liveCleanToolCount(),
-        cleanRun.failed,
-        thoughtCountForTool(lastToolCallId),
-        () => cleanRun.activeToolName ?? currentCleanActivity(),
-      )]).render(width);
-    }
-    if (cleanRun.lastCompletedToolCallId === lastToolCallId && cleanRun.count > 0) {
-      return block([summaryRow(
-        summaryTheme,
-        cleanRun.count,
-        cleanRun.failed,
-        thoughtCountForTool(lastToolCallId),
-        currentCleanActivity,
-      )]).render(width);
-    }
-    return [];
-  };
-
+  const settledActivitySummaries = new WeakMap<ActivityGroup, {
+    width: number; theme: unknown; count: number; failed: number; thoughts: number;
+    activity: string; collapsed: boolean; nested: number; lines: string[];
+  }>();
   const renderActivityGroupSummary = (
     group: ActivityGroup,
     width: number,
     collapsedDone = false,
   ): string[] => {
-    const fit = (lines: string[]) => lines.map((line) => truncateToWidth(line, Math.max(1, width), ""));
     const summaryTheme = activityGroupTheme(group);
     if (!summaryTheme || !activityTimeline.hasWork(group)) return [];
     const owner = activityGroupOwner(group);
     const settled = owner ? settledSummaries.get(owner) : undefined;
     const toolCount = group.toolCallIds.length;
     const nestedCount = group.toolCallIds.reduce((count, id) => count + nestedTools.count(id), 0);
-    const live = () => cleanRun.activeToolName ?? currentCleanActivity();
-    const currentGroup = activityTimeline.currentGroup();
-    const isLiveGroup = currentGroup?.id === group.id &&
-      !activityTimeline.isSettled(group.id) &&
-      !cleanRun.settled;
-    if (settled) {
-      return fit(block([summaryRow(
-        summaryTheme,
-        group.hardBoundarySplit ? toolCount : Math.max(settled.count, toolCount),
-        group.hardBoundarySplit ? 0 : settled.failed,
-        Math.max(settled.thoughtCount, group.thoughtCount),
-        settled.activity,
-        collapsedDone,
-        nestedCount,
-      )]).render(width));
-    }
-    if (owner && isLiveGroup) {
+    const isLiveGroup = activityTimeline.currentGroup()?.id === group.id &&
+      !activityTimeline.isSettled(group.id) && !cleanRun.settled;
+    if (!settled && isLiveGroup) {
       // Only the current, unsettled group may consume live run state.
-      return fit(block([summaryRow(
-        summaryTheme,
-        Math.max(toolCount, liveCleanToolCount()),
-        cleanRun.failed,
-        group.thoughtCount,
-        live,
-        collapsedDone,
-        nestedCount,
-      )]).render(width));
+      const activity = owner ? () => cleanRun.activeToolName ?? currentCleanActivity() : "thinking";
+      return block([summaryRow(
+        summaryTheme, owner ? Math.max(toolCount, liveCleanToolCount()) : toolCount,
+        cleanRun.failed, group.thoughtCount, activity, collapsedDone, nestedCount,
+      )]).render(width).map((line) => truncateToWidth(line, Math.max(1, width), ""));
     }
-    if (!owner && isLiveGroup) {
-      // Thought-only current group while the model is still working.
-      return fit(block([summaryRow(
-        summaryTheme,
-        toolCount,
-        cleanRun.failed,
-        group.thoughtCount,
-        "thinking",
-        collapsedDone,
-        nestedCount,
-      )]).render(width));
-    }
-    // Finished group with no durable summary: a completed Thought-only turn, or
-    // a group split apart by a native custom renderer.
-    return fit(block([summaryRow(
-      summaryTheme,
-      toolCount,
-      0,
-      group.thoughtCount,
-      "done",
-      collapsedDone,
-      nestedCount,
-    )]).render(width));
+    const count = group.hardBoundarySplit ? toolCount : Math.max(settled?.count ?? 0, toolCount);
+    const failed = group.hardBoundarySplit ? 0 : settled?.failed ?? 0;
+    const thoughts = Math.max(settled?.thoughtCount ?? 0, group.thoughtCount);
+    const activityValue = settled?.activity ?? "done";
+    const activity = typeof activityValue === "function" ? activityValue() : activityValue;
+    const cached = settledActivitySummaries.get(group);
+    if (cached?.width === width && cached.theme === summaryTheme && cached.count === count && cached.failed === failed &&
+        cached.thoughts === thoughts && cached.activity === activity && cached.collapsed === collapsedDone &&
+        cached.nested === nestedCount) return cached.lines;
+    const lines = block([summaryRow(
+      summaryTheme, count, failed, thoughts, activity, collapsedDone, nestedCount,
+    )]).render(width).map((line) => truncateToWidth(line, Math.max(1, width), ""));
+    settledActivitySummaries.set(group, {
+      width, theme: summaryTheme, count, failed, thoughts, activity, collapsed: collapsedDone, nested: nestedCount, lines,
+    });
+    return lines;
   };
 
   /**
@@ -3626,7 +3738,7 @@ export default function prettyTui(pi: ExtensionAPI) {
     };
   };
 
-  const hiddenToolResult = (context: any, options: any, output: string): Component => {
+  const hiddenToolResult = (context: any, options: any, _output: string): Component => {
     if (options.isPartial) setStatus(context, "running");
     else completeStatus(context);
     return block([]);
@@ -4086,14 +4198,6 @@ export default function prettyTui(pi: ExtensionAPI) {
     messageContentItems(message).filter(
       (item: any) => item.type === "toolCall" && item.id,
     );
-
-  const conciseActivityText = (value: string): string =>
-    value
-      .split("\n")
-      .map((line) => line.trim())
-      .find(Boolean)
-      ?.replace(/^#{1,6}\s+/u, "")
-      .replace(/^\*\*(.*?)\*\*$/u, "$1") ?? "";
 
   const trackThinkingActivity = (message: any): void => {
     if (message?.role !== "assistant") return;
