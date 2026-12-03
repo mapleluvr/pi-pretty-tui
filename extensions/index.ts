@@ -52,6 +52,8 @@ import {
   assistantMessageKey,
   assistantTerminalState,
   thinkingText,
+  thinkingSignatureSummary,
+  thinkingOrSignatureText,
   visibleAssistantText,
   type ActivityGroup,
   type ActivityMember,
@@ -1368,12 +1370,7 @@ export default function prettyTui(pi: ExtensionAPI) {
     };
 
     const eligibleThinking = (message: any) =>
-      Array.isArray(message?.content) &&
-      message.content.some(
-        (item: any) => item?.type === "thinking" &&
-          typeof item.thinking === "string" &&
-          item.thinking.length > 0,
-      );
+      thinkingOrSignatureText(message).length > 0;
 
     const refreshGroup = (group: ActivityGroup) => {
       refreshActivityGroup(group);
@@ -1419,6 +1416,10 @@ export default function prettyTui(pi: ExtensionAPI) {
           } else finishRun();
         }
         finishRun();
+        if (previews.length === 0) {
+          const signatureSummary = thinkingSignatureSummary(message);
+          if (signatureSummary) previews.push(signatureSummary);
+        }
       }
       for (let index = 0; index < children.length; index++) {
         const child = children[index];
@@ -1479,8 +1480,19 @@ export default function prettyTui(pi: ExtensionAPI) {
           : !(explicitThinkingVisibility.get(this) ?? !compactThinkingHidden);
         const error = assistantErrorText(message);
         const showSharedTerminal = error !== undefined || renderMode === "compact" && assistantTerminalState(message);
+        const signatureOnlySummary = !thinkingText(message) ? thinkingSignatureSummary(message) : "";
+        const withSyntheticThought =
+          signatureOnlySummary && Array.isArray(message?.content)
+            ? {
+              ...message,
+              content: [
+                { type: "thinking", thinking: signatureOnlySummary },
+                ...message.content.filter((item: any) => item?.type !== "thinking"),
+              ],
+            }
+            : message;
         originalUpdateContent.call(this, showSharedTerminal
-          ? { ...message, errorMessage: undefined, stopReason: "stop" } : message, isStreaming);
+          ? { ...withSyntheticThought, errorMessage: undefined, stopReason: "stop" } : withSyntheticThought, isStreaming);
         if (renderMode === "full" && error !== undefined && !this.hasToolCalls) {
           // Keep the bounded error inside Pi's native message and OSC 133 zone.
           this.contentContainer.addChild({
@@ -1495,7 +1507,7 @@ export default function prettyTui(pi: ExtensionAPI) {
       const groupedThinking = eligibleThinking(message);
       if (groupedThinking) {
         const key = assistantMessageKey(message);
-        activityTimeline.addThinking(key, thinkingText(message));
+        activityTimeline.addThinking(key, thinkingOrSignatureText(message));
         thinkingComponents.set(key, this);
       }
 
@@ -1619,7 +1631,7 @@ export default function prettyTui(pi: ExtensionAPI) {
       if (expanded) {
         contentLines.push(...thoughtPresentation.details(
           this,
-          member.thinking ?? thinkingText(message),
+          member.thinking ?? thinkingOrSignatureText(message),
           groupTheme,
           Math.max(1, childWidth - visibleWidth("  │ ")),
         ));
@@ -4106,7 +4118,7 @@ export default function prettyTui(pi: ExtensionAPI) {
       if (message.role === "assistant") {
         const answerText = assistantAnswerText(message);
         if (answerText) responseAnswerTexts.set(entry.id, answerText);
-        const thinking = thinkingText(message);
+        const thinking = thinkingOrSignatureText(message);
         if (thinking) {
           activityTimeline.addThinking(assistantMessageKey(message), thinking);
         }
@@ -4201,7 +4213,7 @@ export default function prettyTui(pi: ExtensionAPI) {
 
   const trackThinkingActivity = (message: any): void => {
     if (message?.role !== "assistant") return;
-    const thinking = thinkingText(message);
+    const thinking = thinkingOrSignatureText(message);
     if (thinking) activityTimeline.addThinking(assistantMessageKey(message), thinking);
   };
 

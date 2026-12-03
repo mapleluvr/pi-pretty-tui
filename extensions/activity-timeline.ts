@@ -385,6 +385,33 @@ export const thinkingText = (message: any): string => {
     .join("\n\n");
 };
 
+export const thinkingSignatureLengths = (message: any): number[] => {
+  if (!Array.isArray(message?.content)) return [];
+  const lengths: number[] = [];
+  for (const item of message.content) {
+    if (!item || typeof item !== "object") continue;
+    for (const key of ["thinkingSignature", "textSignature", "thoughtSignature"] as const) {
+      const value = item[key];
+      if (typeof value === "string" && value.trim().length > 0) {
+        lengths.push(value.length);
+      }
+    }
+  }
+  return lengths;
+};
+
+export const thinkingSignatureSummary = (message: any): string => {
+  const lengths = thinkingSignatureLengths(message);
+  if (lengths.length === 0) return "";
+  const total = lengths.reduce((sum, len) => sum + len, 0);
+  return lengths.length === 1
+    ? `Signature length: ${total}`
+    : `Signature length: ${total} (${lengths.join(" + ")})`;
+};
+
+export const thinkingOrSignatureText = (message: any): string =>
+  thinkingText(message) || thinkingSignatureSummary(message);
+
 export const visibleAssistantText = (message: any): boolean =>
   typeof message?.content === "string"
     ? message.content.trim().length > 0

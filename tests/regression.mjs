@@ -4289,6 +4289,113 @@ if (typeof InteractiveMode.prototype.maybeShowCacheMissNotice === "function") {
   console.log("Deferred live cache notice joined its tool group.");
 }
 
+// Thinking signature fallback: messages with neither thinking text nor signature
+// do not increment thoughts; signature-only messages count as 1 thought in clean
+// and render the signature length concisely across clean, compact, and full.
+{
+  const commandContext = { hasUI: true, ui: { notify() {} } };
+  const renderLines = (component) => component.render(100).map(stripTerminalSequences);
+  const plainMsg = {
+    role: "assistant",
+    timestamp: "sig-plain",
+    content: [{ type: "text", text: "PLAIN_REPLY" }],
+  };
+  const sigOnlyMsg = {
+    role: "assistant",
+    timestamp: "sig-only",
+    content: [{ type: "text", text: "SIG_REPLY", textSignature: "a".repeat(1024) }],
+  };
+  const multiSigMsg = {
+    role: "assistant",
+    timestamp: "sig-multi",
+    content: [
+      { type: "text", text: "MULTI_SIG_REPLY", textSignature: "a".repeat(928) },
+      { type: "toolCall", id: "sig-tool-1", name: "bash", arguments: {}, thoughtSignature: "b".repeat(1024) },
+    ],
+  };
+  const textAndSigMsg = {
+    role: "assistant",
+    timestamp: "sig-with-text",
+    content: [
+      { type: "thinking", thinking: "REAL_THOUGHT_TEXT", thinkingSignature: "c".repeat(512) },
+      { type: "text", text: "TEXT_AND_SIG_REPLY", textSignature: "d".repeat(256) },
+    ],
+  };
+
+  await commands.get("pretty-tui").handler("clean", commandContext);
+  await emit("session_start", {}, sessionContext([]));
+  await emit("message_update", { message: plainMsg });
+  await emit("message_end", { message: plainMsg });
+  const plainComponent = new AssistantMessageComponent(plainMsg);
+  const plainText = renderLines(plainComponent).join("\n");
+  assert.ok(!plainText.includes("thought"), plainText);
+  assert.ok(plainText.includes("PLAIN_REPLY"), plainText);
+
+  await emit("session_start", {}, sessionContext([]));
+  await emit("message_update", { message: sigOnlyMsg });
+  await emit("message_end", { message: sigOnlyMsg });
+  const sigClean = new AssistantMessageComponent(sigOnlyMsg);
+  let sigCleanLines = renderLines(sigClean);
+  assert.ok(sigCleanLines.some((l) => l.includes("Done(1 thought)")), sigCleanLines.join("\n"));
+  sigClean.handleMouse({ type: "click", button: "left", x: 4, y: 1, width: 100, height: sigCleanLines.length });
+  sigCleanLines = renderLines(sigClean);
+  assert.ok(sigCleanLines.some((l) => l.includes("● thought")), sigCleanLines.join("\n"));
+  const thoughtRow = sigCleanLines.findIndex((l) => l.includes("● thought"));
+  sigClean.handleMouse({ type: "click", button: "left", x: 6, y: thoughtRow, width: 100, height: sigCleanLines.length });
+  const sigExpanded = renderLines(sigClean).join("\n");
+  assert.ok(sigExpanded.includes("Signature length: 1024"), sigExpanded);
+
+  await emit("session_start", {}, sessionContext([]));
+  await emit("message_update", { message: multiSigMsg });
+  await emit("message_end", { message: multiSigMsg });
+  const multiClean = new AssistantMessageComponent(multiSigMsg);
+  let multiLines = renderLines(multiClean);
+  assert.ok(multiLines.some((l) => l.includes("1 thought")), multiLines.join("\n"));
+  multiClean.handleMouse({ type: "click", button: "left", x: 4, y: 1, width: 100, height: multiLines.length });
+  multiLines = renderLines(multiClean);
+  const multiThoughtRow = multiLines.findIndex((l) => l.includes("● thought"));
+  multiClean.handleMouse({ type: "click", button: "left", x: 6, y: multiThoughtRow, width: 100, height: multiLines.length });
+  assert.ok(renderLines(multiClean).join("\n").includes("Signature length: 1952 (928 + 1024)"));
+
+  await emit("session_start", {}, sessionContext([]));
+  await emit("message_update", { message: textAndSigMsg });
+  await emit("message_end", { message: textAndSigMsg });
+  const bothClean = new AssistantMessageComponent(textAndSigMsg);
+  let bothLines = renderLines(bothClean);
+  assert.ok(bothLines.some((l) => l.includes("Done(1 thought)")), bothLines.join("\n"));
+  bothClean.handleMouse({ type: "click", button: "left", x: 4, y: 1, width: 100, height: bothLines.length });
+  bothLines = renderLines(bothClean);
+  const bothThoughtRow = bothLines.findIndex((l) => l.includes("● thought"));
+  bothClean.handleMouse({ type: "click", button: "left", x: 6, y: bothThoughtRow, width: 100, height: bothLines.length });
+  const bothExpanded = renderLines(bothClean).join("\n");
+  assert.ok(bothExpanded.includes("REAL_THOUGHT_TEXT"), bothExpanded);
+  assert.ok(!bothExpanded.includes("Signature length:"), bothExpanded);
+
+  await commands.get("pretty-tui").handler("compact", commandContext);
+  const plainCompact = new AssistantMessageComponent(plainMsg);
+  assert.ok(!renderLines(plainCompact).join("\n").includes("thought"));
+  const sigCompact = new AssistantMessageComponent(sigOnlyMsg);
+  let compactRows = renderLines(sigCompact);
+  assert.ok(compactRows.some((l) => l.includes("thought ▸")), compactRows.join("\n"));
+  assert.ok(compactRows.some((l) => l.includes("Signature length: 1024")), compactRows.join("\n"));
+  const compactThoughtY = compactRows.findIndex((l) => l.includes("Signature length: 1024"));
+  sigCompact.handleMouse({ type: "click", button: "left", x: 6, y: compactThoughtY, width: 100, height: compactRows.length });
+  compactRows = renderLines(sigCompact);
+  assert.ok(compactRows.some((l) => l.includes("thought ▾")), compactRows.join("\n"));
+  assert.ok(compactRows.some((l) => l.includes("Signature length: 1024")), compactRows.join("\n"));
+
+  await commands.get("pretty-tui").handler("full", commandContext);
+  const plainFull = new AssistantMessageComponent(plainMsg);
+  assert.ok(!renderLines(plainFull).join("\n").includes("thought"));
+  const sigFull = new AssistantMessageComponent(sigOnlyMsg);
+  const fullRows = renderLines(sigFull).join("\n");
+  assert.ok(fullRows.includes("╭─ thought"), fullRows);
+  assert.ok(fullRows.includes("Signature length: 1024"), fullRows);
+
+  await commands.get("pretty-tui").handler("clean", commandContext);
+  console.log("Thinking signature fallback across clean/compact/full passed.");
+}
+
 InteractiveMode.prototype.showStatus.call(
   {
     ui: { requestRender() {} },
