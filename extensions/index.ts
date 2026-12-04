@@ -1,7 +1,16 @@
 import { errorTemplateKey } from "./error-template.js";
 import { ERROR_PREVIEW_MAX_CHARS, renderErrorPreview } from "./error-preview.js";
+import { installSelectionCopy, selectableRow, selectionMetadataActive } from "./selection-ranges.js";
 import { isNativeImageRow } from "./ansi-style.js";
 import { cardMargin, cardBackground, frameNativeRows, nativeFrameWidth } from "./full-frame.js";
+import {
+  themedInlineContext,
+  withNativeEmphasis,
+  type InlineStyleContext,
+  type InlineToken,
+} from "./markdown-emphasis.js";
+import { gapRowsAfterBlock, renderSpacedList } from "./markdown-spacing.js";
+import { editDiffLayout } from "./edit-diff.js";
 import { ThoughtPresentation } from "./thought-presentation.js";
 import { isThirdPartyTool, renderToolProjection, THIRD_PARTY_TOOL, toolLabel, type ToolProjection } from "./tool-presentation.js";
 import { NestedTools, NESTED_SNAPSHOT_ENTRY } from "./nested-tools.js";
@@ -30,12 +39,15 @@ import {
   copyToClipboard,
   getAgentDir,
   getMarkdownTheme,
+  getLanguageFromPath,
+  highlightCode,
   type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
 import {
   type Component,
   Markdown,
   stripTerminalSequences,
+  sliceByColumn,
   truncateToWidth,
   TuiAltScreen,
   type TuiMouseEvent,
@@ -68,6 +80,12 @@ const RESPONSE_FOOTER_ENTRY_TYPE = "pretty-tui-response-footer";
 type PrettyTuiConfig = {
   enabled?: boolean;
   mode?: PrettyTuiMode;
+  messageCopy?: boolean;
+  codeBlockCopy?: boolean;
+  /** Exclude plugin decoration from fullscreen selections. Opt-in. */
+  selectionCopy?: boolean;
+  /** "native" keeps Pi's flags-only strong and emphasis. Read when the extension loads. */
+  markdownEmphasis?: "themed" | "native";
   /** Legacy location used by the first mode implementation. */
   bash?: {
     mode?: "full" | "compact";
@@ -89,6 +107,8 @@ export default function prettyTui(pi: ExtensionAPI) {
   const configPath = join(getAgentDir(), "pretty-tui.json");
   let config = loadConfig(configPath);
   const activeForSession = config.enabled !== false;
+  const messageCopyEnabled = config.messageCopy !== false;
+  const codeBlockCopyEnabled = config.codeBlockCopy !== false;
   const configuredMode = config.mode ?? config.bash?.mode;
   let renderMode: PrettyTuiMode = configuredMode === "full" || configuredMode === "compact" || configuredMode === "clean"
     ? configuredMode
@@ -185,8 +205,23 @@ export default function prettyTui(pi: ExtensionAPI) {
   };
   const emptyRows: string[] = [];
   type ErrorFormat = Parameters<typeof renderErrorPreview>[3];
+  const expandedErrorRuns = new WeakSet<object>();
+  const errorDisclosureRows = new WeakMap<object, { start: number; end: number }>();
+  const errorDisclosureHit = (component: Component, event: { y: number }) => {
+    const rows = errorDisclosureRows.get(component);
+    return renderMode !== "full" && Boolean(rows && event.y >= rows.start && event.y < rows.end);
+  };
+  const handleErrorDisclosureMouse = (component: Component, event: { button?: string; type?: string; y: number }) => {
+    if (event.button !== "left" || !errorDisclosureHit(component, event)) return undefined;
+    if (event.type === "press") return { handled: true };
+    if (event.type !== "click") return undefined;
+    if (expandedErrorRuns.has(component)) expandedErrorRuns.delete(component);
+    else expandedErrorRuns.add(component);
+    currentTui?.requestRender?.();
+    return { handled: true };
+  };
   const errorPreviewCache = new WeakMap<object, {
-    raw: string; width: number; theme: unknown; format: ErrorFormat; count: number; compact: boolean; padding: number; rows: string[];
+    raw: string; width: number; theme: unknown; format: ErrorFormat; count: number; compact: boolean; padding: number; expanded: boolean; disclosureEnd: number; rows: string[];
   }>();
   const runningColor = (theme: any, text: string): string =>
     typeof currentPromptEditor?.borderColor === "function"
@@ -210,14 +245,14 @@ export default function prettyTui(pi: ExtensionAPI) {
   let latestActivityStatusGeneration = 0;
   const renderLatestActivityStatus = (status: LatestActivityStatus, width: number, theme: any): string => {
     const severity = status.severity ?? "status";
-    const icon = severity === "error" ? "✕" : severity === "success" ? "✓" : "◇";
+    const icon = severity === "error" ? "✕ " : severity === "success" ? "✓ " : "";
     const color = severity === "error"
       ? "error"
       : severity === "success"
         ? "success"
         : "dim";
     const detail = status.detail?.trim() ? ` — ${status.detail.trim()}` : "";
-    return truncateToWidth(` ${theme.fg(color, `${icon} ${status.title}`)}${theme.fg("dim", detail)}`, Math.max(1, width), "…");
+    return truncateToWidth(` ${theme.fg(color, `${icon}${status.title}`)}${theme.fg("dim", detail)}`, Math.max(1, width), "…");
   };
   const refreshLatestActivityWidget = () => {
     if (!currentExtensionUi?.setWidget) return;
@@ -341,8 +376,13 @@ export default function prettyTui(pi: ExtensionAPI) {
     component: Markdown;
   }>();
   let activityUpdateSequence = 0;
+  const pendingProviderNotices = new Map<string, {
+    mode: any; title: string; content: string; toolCallIds: string[];
+  }>();
   // Assigned by the interactive-mode patch below; tool events carry no `this`.
-  let flushDeferredCacheNotices: ((toolCallId: string) => void) | undefined;
+  let flushDeferredProviderNotices: ((toolCallId?: string) => void) | undefined;
+  const isProviderNotice = (key: string | undefined): boolean =>
+    /^(?:runtime:)?(?:cache-miss|reasoning-drop):/.test(key ?? "");
   const assistantBoundaryKeys = new Set<string>();
   const cleanCompactToolCallIds = new Set<string>();
   const cleanGroupToolCallIds = new Map<string, string[]>();
@@ -364,6 +404,17 @@ export default function prettyTui(pi: ExtensionAPI) {
     }
   };
   const transcriptMarkdownActive = () => transcriptMarkdownDepth > 0;
+  // Assistant answers only. The transcript scope also covers user messages,
+  // thinking and activity updates, which keep Pi's strong and emphasis styling.
+  const assistantBodyMarkdown = new WeakSet<object>();
+  const markAssistantBodyMarkdown = (component: any) => {
+    // Pi adds answer text directly; a thought block is wrapped in a MouseRegion.
+    // A component built before this runtime is covered too: the rendered-mode
+    // symbols are per runtime, so its first render here re-runs updateContent.
+    for (const child of component.contentContainer?.children ?? []) {
+      if (child instanceof Markdown && !(child as any).defaultTextStyle) assistantBodyMarkdown.add(child);
+    }
+  };
 
   const setCleanGroupMembers = (lastToolCallId: string, toolCallIds: string[]) => {
     cleanGroupToolCallIds.set(lastToolCallId, toolCallIds);
@@ -578,7 +629,7 @@ export default function prettyTui(pi: ExtensionAPI) {
     member: ActivityMember,
     width: number,
     theme: any,
-  ): string[] => {
+  ): readonly string[] => {
     const content = member.updateContent ?? "";
     if (!content) return [];
     let cached = activityUpdateMarkdownComponents.get(member.id);
@@ -597,10 +648,9 @@ export default function prettyTui(pi: ExtensionAPI) {
       activityUpdateMarkdownComponents.set(member.id, cached);
     }
     const lines = withTranscriptMarkdown(() => cached.component.render(Math.max(1, width)));
-    while (lines.length > 0 && stripTerminalSequences(lines[lines.length - 1]).trim() === "") {
-      lines.pop();
-    }
-    return lines;
+    let end = lines.length;
+    while (end > 0 && stripTerminalSequences(lines[end - 1]).trim() === "") end--;
+    return end === lines.length ? lines : lines.slice(0, end);
   };
 
   const activityUpdateStyle = (member: ActivityMember, theme: any) => {
@@ -626,9 +676,11 @@ export default function prettyTui(pi: ExtensionAPI) {
   ): string[] => {
     if (renderMode !== "clean" || !activityGroupRevealed(group)) return [];
     const { prefix, continuation, childWidth } = activityTreeStyle(group, member, width, theme);
-    const title = truncateToWidth(member.updateTitle ?? "Update", Math.max(1, childWidth - 2), "…");
     const style = activityUpdateStyle(member, theme);
-    const lines = [style.icon + style.title(title)];
+    const title = member.updateTitle ?? "Update";
+    const lines = isProviderNotice(member.updateKey)
+      ? wrapTextWithAnsi(style.icon + style.title(title), childWidth)
+      : [style.icon + style.title(truncateToWidth(title, Math.max(1, childWidth - 2), "…"))];
     if (member.updateContent) {
       const detailWidth = Math.max(1, childWidth - visibleWidth("  │ "));
       const detailLines = renderActivityUpdateMarkdown(member, detailWidth, theme);
@@ -653,21 +705,69 @@ export default function prettyTui(pi: ExtensionAPI) {
     format: ErrorFormat,
     padding = 0,
   ): string[] => {
+    errorDisclosureRows.delete(component);
     const run = renderMode === "full" || format === "native" ? unfoldedError : errorRun(component);
     if (run.hidden) return emptyRows;
     const theme = defaultActivityTheme();
     const { count, compact } = run;
+    const interactive = renderMode !== "full" && format !== "native" && count > 1;
+    const expanded = interactive && expandedErrorRuns.has(component);
     const cached = errorPreviewCache.get(component);
     if (cached?.width === width && cached.raw === raw && cached.theme === theme && cached.format === format &&
-        cached.count === count && cached.compact === compact && cached.padding === padding) return cached.rows;
-    const rows = renderErrorPreview(raw, width, theme, format, count, compact, padding);
-    errorPreviewCache.set(component, { raw, width, theme, format, count, compact, padding, rows });
+        cached.count === count && cached.compact === compact && cached.padding === padding && cached.expanded === expanded) {
+      if (interactive) {
+        errorDisclosureRows.set(component, { start: compact ? 0 : 1, end: cached.disclosureEnd });
+        mouseClickHitTests.set(component, (event) => errorDisclosureHit(component, event));
+      }
+      return cached.rows;
+    }
+    const headRows = renderErrorPreview(raw, width, theme, format, count, compact, padding, expanded);
+    const disclosureEnd = headRows.length;
+    let rows = headRows;
+    if (interactive) {
+      errorDisclosureRows.set(component, { start: compact ? 0 : 1, end: disclosureEnd });
+      mouseClickHitTests.set(component, (event) => errorDisclosureHit(component, event));
+      if (expanded && errorChatContainer?.children) {
+        const children: Component[] = errorChatContainer.children;
+        const index = errorChildIndex(children, component);
+        if (index >= 0) {
+          rows = [...headRows];
+          for (let i = index + 1; i < index + count; i++) {
+            const retryDescriptor = errorDescriptor(children[i]);
+            if (retryDescriptor) {
+              rows.push(...renderErrorPreview(retryDescriptor.raw, width, theme, format, 1, true, padding, false));
+            }
+          }
+        }
+      }
+    }
+    errorPreviewCache.set(component, { raw, width, theme, format, count, compact, padding, expanded, disclosureEnd, rows });
     return rows;
+  };
+
+  const renderStandaloneWarning = (member: ActivityMember, width: number): string[] => {
+    const theme = defaultActivityTheme();
+    const style = activityUpdateStyle(member, theme);
+    const title = stripTerminalSequences(member.updateTitle ?? "Warning");
+    const content = stripTerminalSequences(member.updateContent ?? "");
+    const heading = style.icon + style.title(title);
+    const prefix = heading + (content ? theme.fg("dim", " · ") : "");
+    const text = prefix + theme.fg("muted", content);
+    const continuation = " ".repeat(Math.min(2, Math.max(0, width - 1)));
+    const rows: string[] = [];
+    for (const line of text.split("\n")) {
+      const wrapped = wrapTextWithAnsi(line, Math.max(1, width - visibleWidth(continuation)));
+      rows.push(...wrapped.map((row, index) => (rows.length || index ? continuation : "") + row));
+    }
+    return ["", ...rows.map((line) => truncateToWidth(line, Math.max(1, width), ""))];
   };
 
   const renderPendingActivityUpdate = (member: ActivityMember, width: number, component?: any): string[] => {
     if (component && member.updateSeverity === "error" && member.updateTitle === "Error") {
       return renderStandaloneError(component, assistantErrorText(component.lastMessage) ?? "Unknown error", width, "assistant");
+    }
+    if (member.updateSeverity === "warning") {
+      return renderStandaloneWarning(member, width);
     }
     const theme = defaultActivityTheme();
     const title = truncateToWidth(member.updateTitle ?? "Update", Math.max(1, width - 2), "…");
@@ -722,7 +822,7 @@ export default function prettyTui(pi: ExtensionAPI) {
     return { handled: true };
   };
 
-  const saveConfig = (nextConfig: Record<string, any>) => {
+  const saveConfig = (nextConfig: Record<string, unknown>) => {
     config = nextConfig;
     mkdirSync(getAgentDir(), { recursive: true });
     writeFileSync(configPath, `${JSON.stringify(config, null, 2)}\n`, { encoding: "utf8", mode: 0o600 });
@@ -741,28 +841,44 @@ export default function prettyTui(pi: ExtensionAPI) {
         { value: "compact", label: "compact", description: "Concise summaries for all built-in tools" },
         { value: "clean", label: "clean", description: "Group supported tools into Running/Done status" },
         { value: "save-error", label: "save-error", description: "Save the latest full error text to a local file" },
-        { value: "status", label: "status", description: "Show the current mode" },
+        { value: "message-copy on", label: "message-copy on", description: "Enable user-message and final-answer copying and reload" },
+        { value: "message-copy off", label: "message-copy off", description: "Disable user-message and final-answer copying and reload" },
+        { value: "code-block-copy on", label: "code-block-copy on", description: "Show code-block Copy controls and reload" },
+        { value: "code-block-copy off", label: "code-block-copy off", description: "Hide code-block Copy controls and reload" },
+        { value: "selection-copy on", label: "selection-copy on", description: "Copy selected text without UI borders in fullscreen mode; enable and reload" },
+        { value: "selection-copy off", label: "selection-copy off", description: "Restore native selection copying and reload" },
+        { value: "status", label: "status", description: "Show the current settings" },
       ];
       const filtered = items.filter((item) => item.value.startsWith(prefix.trim().toLowerCase()));
       return filtered.length > 0 ? filtered : null;
     },
     handler: async (args, ctx) => {
       let requested = args.trim().toLowerCase();
+      if (!requested && !ctx.hasUI) requested = "status";
 
-      if (!requested) {
-        if (!ctx.hasUI) {
-          ctx.ui.notify(
-            `pi-pretty-tui: ${config.enabled !== false ? "enabled" : "disabled"} · mode: ${renderMode}`,
-            "info",
-          );
-          return;
-        }
+      while (!requested) {
         const enabled = `Enabled — ${config.enabled !== false ? "on" : "off"}`;
         const full = `Full — full tool details and output${renderMode === "full" ? " (current)" : ""}`;
         const compact = `Compact — concise tool summaries and nested calls${renderMode === "compact" ? " (current)" : ""}`;
         const clean = `Clean — group supported tools into Running/Done status${renderMode === "clean" ? " (current)" : ""}`;
-        const selected = await ctx.ui.select("pi-pretty-tui settings", [enabled, full, compact, clean]);
+        const selectionCopy = `Selection copy — ${config.selectionCopy === true ? "on" : "off"} · copy text without UI borders (fullscreen, experimental)`;
+        const messageCopy = `Message copy — ${config.messageCopy !== false ? "on" : "off"} · user messages and final answers`;
+        const codeBlockCopy = `Code block copy — ${config.codeBlockCopy !== false ? "on" : "off"} · code-block Copy controls`;
+        const copySettings = "Copy settings — message, code block and selection copying";
+        const selected = await ctx.ui.select("pi-pretty-tui settings", [enabled, full, compact, clean, copySettings]);
         if (!selected) return;
+        if (selected === copySettings) {
+          const back = "Back";
+          const copy = await ctx.ui.select("Copy settings", [messageCopy, codeBlockCopy, selectionCopy, back]);
+          if (!copy) return;
+          if (copy === back) continue;
+          requested = copy === messageCopy
+            ? config.messageCopy !== false ? "message-copy off" : "message-copy on"
+            : copy === codeBlockCopy
+              ? config.codeBlockCopy !== false ? "code-block-copy off" : "code-block-copy on"
+              : config.selectionCopy === true ? "selection-copy off" : "selection-copy on";
+          continue;
+        }
         requested = selected === enabled
           ? config.enabled !== false ? "disable" : "enable"
           : selected === full
@@ -774,7 +890,7 @@ export default function prettyTui(pi: ExtensionAPI) {
 
       if (requested === "status") {
         ctx.ui.notify(
-          `pi-pretty-tui: ${config.enabled !== false ? "enabled" : "disabled"} · mode: ${renderMode}`,
+          `pi-pretty-tui: ${config.enabled !== false ? "enabled" : "disabled"} · mode: ${renderMode} · message copy: ${config.messageCopy !== false ? "on" : "off"} · code block copy: ${config.codeBlockCopy !== false ? "on" : "off"} · selection copy: ${config.selectionCopy === true ? "on" : "off"}`,
           "info",
         );
         return;
@@ -809,6 +925,28 @@ export default function prettyTui(pi: ExtensionAPI) {
         ctx.ui.notify("No matching error in this transcript", "warning");
         return;
       }
+      const copySetting = /^(message-copy|code-block-copy|selection-copy) (on|off)$/.exec(requested);
+      if (copySetting) {
+        const key = copySetting[1] === "message-copy" ? "messageCopy"
+          : copySetting[1] === "code-block-copy" ? "codeBlockCopy" : "selectionCopy";
+        const enabled = copySetting[2] === "on";
+        try {
+          saveConfig({ ...config, [key]: enabled });
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          ctx.ui.notify(`Could not save ${copySetting[1]} setting: ${message}`, "error");
+          return;
+        }
+        const label = key === "messageCopy" ? "Message copying"
+          : key === "codeBlockCopy" ? "Code-block copying" : "Border-free selection copying";
+        ctx.ui.notify(`${label} ${enabled ? "enabled" : "disabled"}; reloading…`, "info");
+        try { await ctx.reload(); }
+        catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          ctx.ui.notify(`Setting saved, but automatic reload failed: ${message}`, "warning");
+        }
+        return;
+      }
       if (requested === "enable" || requested === "disable") {
         const enabled = requested === "enable";
         try {
@@ -832,7 +970,7 @@ export default function prettyTui(pi: ExtensionAPI) {
         }
       }
       if (requested !== "full" && requested !== "compact" && requested !== "clean") {
-        ctx.ui.notify("Usage: /pretty-tui [enable|disable|full|compact|clean|status|save-error [n]]", "error");
+        ctx.ui.notify("Usage: /pretty-tui [enable|disable|full|compact|clean|status|save-error [n]|message-copy on|message-copy off|code-block-copy on|code-block-copy off|selection-copy on|selection-copy off]", "error");
         return;
       }
 
@@ -859,6 +997,7 @@ export default function prettyTui(pi: ExtensionAPI) {
   // render patches or override built-in tools until the next enabled reload.
   if (!activeForSession) return;
   pi.on("session_shutdown", stopWorkingElapsedTimer);
+  if (config.selectionCopy === true) pi.on("session_shutdown", installSelectionCopy());
 
   // Give Pi's main prompt editor a complete rounded frame. Render the native
   // editor at a two-column narrower width so cursor layout, wrapping, IME, and
@@ -894,12 +1033,12 @@ export default function prettyTui(pi: ExtensionAPI) {
         indicator.renderInBorder = originalRenderInBorder;
       }
     };
-    const patchedEditorRender = function (this: any, width: number): string[] {
+    const patchedEditorRender = function (this: any, width: number): readonly string[] {
       currentPromptEditor = this;
       if (width < 3) return originalEditorRender.call(this, width);
 
       const innerWidth = width - 2;
-      const lines = originalEditorRender.call(this, innerWidth) as string[];
+      const lines: readonly string[] = originalEditorRender.call(this, innerWidth);
       const visibleLineCount = Math.max(0, Number(this.renderedVisibleLineCount) || 0);
       const bottomBorderIndex = visibleLineCount + 1;
       const fitInnerWidth = (line: string) =>
@@ -907,9 +1046,9 @@ export default function prettyTui(pi: ExtensionAPI) {
 
       return lines.map((line, index) => {
         const fitted = fitInnerWidth(line);
-        if (index === 0) return this.borderColor("╭") + fitted + this.borderColor("╮");
-        if (index === bottomBorderIndex) return this.borderColor("╰") + fitted + this.borderColor("╯");
-        if (index < bottomBorderIndex) return this.borderColor("│") + fitted + this.borderColor("│");
+        if (index === 0) return selectableRow(this.borderColor("╭") + fitted + this.borderColor("╮"), width, []);
+        if (index === bottomBorderIndex) return selectableRow(this.borderColor("╰") + fitted + this.borderColor("╯"), width, []);
+        if (index < bottomBorderIndex) return selectableRow(this.borderColor("│") + fitted + this.borderColor("│"), width, [[1, width - 1]]);
         // Autocomplete remains outside the input frame, aligned to its content.
         return " " + fitted + " ";
       });
@@ -1075,9 +1214,10 @@ export default function prettyTui(pi: ExtensionAPI) {
           const bottom = border("╰" + "─".repeat(Math.max(0, measured.frameWidth - 2)) + "╯");
           const body = measured.body.map((line: string) => {
             const padding = " ".repeat(Math.max(0, measured.contentWidth - visibleWidth(line)));
-            return border("│ ") + line + padding + border(" │");
+            return selectableRow(border("│ ") + line + padding + border(" │"), measured.frameWidth, [[2, 2 + Math.max(1, Math.min(measured.contentWidth, visibleWidth(line)))]]);
           });
-          return [top, ...body, bottom].map((line: string) => left + line + right);
+          return [selectableRow(top, measured.frameWidth, []), ...body, selectableRow(bottom, measured.frameWidth, [])]
+            .map((line: string) => selectableRow(left + line + right, width, [[measured.leftPad, width - measured.rightPad]]));
         },
         handleMouse(event: any) {
           const measured = layout(event.width);
@@ -1106,7 +1246,7 @@ export default function prettyTui(pi: ExtensionAPI) {
             }));
             if (result?.handled) return result;
           }
-          if (fullscreenTui && event.type === "click" && event.button === "left" && userText.trim()) {
+          if (messageCopyEnabled && fullscreenTui && event.type === "click" && event.button === "left" && userText.trim()) {
             copyTranscriptText(userText);
             return { handled: true };
           }
@@ -1118,8 +1258,17 @@ export default function prettyTui(pi: ExtensionAPI) {
       };
 
       const bubbleClickHitTest = (event: any) => {
-        if (!fullscreenTui || !userText.trim()) return false;
+        if (!fullscreenTui) return false;
         const measured = layout(event.width);
+        if (!messageCopyEnabled || !userText.trim()) {
+          return mouseClickHitTests.get(markdown)?.({
+            ...event,
+            x: event.x - measured.leftPad - (measured.framed ? 2 : 0),
+            y: event.y - (measured.framed ? 1 : 0),
+            width: measured.contentWidth,
+            height: measured.body.length,
+          }) ?? false;
+        }
         return event.x >= measured.leftPad && event.x < measured.leftPad + measured.frameWidth &&
           event.y >= 0 && event.y < measured.body.length + (measured.framed ? 2 : 0);
       };
@@ -1463,7 +1612,7 @@ export default function prettyTui(pi: ExtensionAPI) {
         ? output.map((line) => isNativeImageRow(line) ? line : truncateToWidth(line, Math.max(1, width), "")) : output;
       panelAssistantViews.set(this, { rows, width: innerWidth, height: nativeLines.length,
         outerWidth: width, mode: renderMode, theme, nativeLines, lines });
-      mouseClickHitTests.set(this, (event) => thoughtRows.has(event.y));
+      mouseClickHitTests.set(this, (event) => thoughtRows.has(event.y) || errorDisclosureHit(this, event));
       return lines;
     };
 
@@ -1501,6 +1650,7 @@ export default function prettyTui(pi: ExtensionAPI) {
           });
         }
         this.lastMessage = message;
+        markAssistantBodyMarkdown(this);
         if (eligibleThinking(message)) thinkingComponents.set(assistantMessageKey(message), this);
         return;
       }
@@ -1528,9 +1678,11 @@ export default function prettyTui(pi: ExtensionAPI) {
         this.hideThinkingBlock = previousHideThinkingBlock;
       }
       this.lastMessage = message;
+      markAssistantBodyMarkdown(this);
     };
 
     const renderAssistantTranscript = function (this: any, width: number): string[] {
+      errorDisclosureRows.delete(this);
       const message = this[originalMessageKey] ?? this.lastMessage;
       if (
         message &&
@@ -1542,7 +1694,12 @@ export default function prettyTui(pi: ExtensionAPI) {
         const lines = renderPanelAssistant.call(this, width);
         const terminal = renderMode === "compact" ? assistantTerminalUpdate(message) : undefined;
         const alert = terminal && renderPendingActivityUpdate(terminal, width, this);
-        return alert?.length ? [...lines, ...alert] : lines;
+        if (alert?.length) {
+          const disclosure = errorDisclosureRows.get(this);
+          if (disclosure) errorDisclosureRows.set(this, { start: disclosure.start + lines.length, end: disclosure.end + lines.length });
+          return [...lines, ...alert];
+        }
+        return lines;
       }
       const terminalMember = assistantTerminalUpdate(message);
       if (!eligibleThinking(message)) {
@@ -1661,6 +1818,11 @@ export default function prettyTui(pi: ExtensionAPI) {
     };
 
     const handleAssistantTranscriptMouse = function (this: any, event: any) {
+      if (errorDescriptor(this)) {
+        patchedRender.call(this, event.width);
+        const disclosure = handleErrorDisclosureMouse(this, event);
+        if (disclosure) return disclosure;
+      }
       const message = this[originalMessageKey] ?? this.lastMessage;
       if (renderMode !== "clean") {
         patchedRender.call(this, event.width);
@@ -1819,7 +1981,8 @@ export default function prettyTui(pi: ExtensionAPI) {
     const component: Component = {
       render: (width) => renderStandaloneError(component, preview, width, native ? "native" : "runtime", mode.outputPad ?? 1),
       invalidate() {},
-    };
+      handleMouse: (event: any) => handleErrorDisclosureMouse(component, event),
+    } as Component;
     runtimeErrorDescriptors.set(component, { source: stack ? "runtime:extension-error" : "runtime:error", title, raw, contentOffset, native, stack });
     errorChatContainer = mode.chatContainer;
     mode.chatContainer.addChild(component);
@@ -1876,14 +2039,9 @@ export default function prettyTui(pi: ExtensionAPI) {
     const originalShowExtensionError = interactiveModePrototype.showExtensionError;
     const originalAddCacheMissNotice = interactiveModePrototype.addCacheMissNotice;
     const originalMaybeShowCacheMissNotice = interactiveModePrototype.maybeShowCacheMissNotice;
+    const originalMaybeShowThinkingDropNotice = interactiveModePrototype.maybeShowThinkingDropNotice;
     const originalAddMessageToChat = interactiveModePrototype.addMessageToChat;
     const cacheMessageContexts = new WeakMap<object, any>();
-    const pendingCacheNotices = new Map<string, {
-      key: string; title: string; content: string; toolCallIds: string[];
-    }>();
-    // The interactive-mode instance that owns the chat container. Tool events
-    // carry no `this`, so deferred notices need this handle to mount.
-    const cacheNoticeHost: { current?: any } = {};
     const cacheNoticeOwners = new WeakMap<object, any>();
     const patchedToggleToolOutputExpansion = function (this: any) {
       if (renderMode !== "clean") {
@@ -1921,11 +2079,11 @@ export default function prettyTui(pi: ExtensionAPI) {
       // and transcript rebuilds consistent with that live presentation.
       const orderedEntries = orderContextEntriesForTranscript(entries);
       cacheMessageContexts.delete(this);
-      // Pi re-derives notices on each rebuild (including when its display
-      // setting changes). Remove old projections, not their work groups.
+      // Pi re-derives cache misses on rebuild. Drop old notice projections,
+      // including live reasoning notices, while keeping their work groups.
       for (const group of activityTimeline.groups()) {
         for (const member of [...group.members]) {
-          if (member.updateKey?.startsWith("cache-miss:") || member.updateKey?.startsWith("runtime:cache-miss:")) {
+          if (member.updateKey && isProviderNotice(member.updateKey)) {
             activityTimeline.discardUpdate(member.updateKey);
             activityUpdateComponents.delete(member.id);
             activityUpdateMarkdownComponents.delete(member.id);
@@ -2047,9 +2205,7 @@ export default function prettyTui(pi: ExtensionAPI) {
       }
     };
 
-    // One projection component per activity update member. Cache notices are
-    // also mounted immediately after the tool that anchors them, so container
-    // order matches group order even when the notice arrives before the tools.
+    // Keep notice projections in the same order as their timeline members.
     const mountActivityUpdate = (
       mode: any,
       group: ActivityGroup,
@@ -2057,19 +2213,7 @@ export default function prettyTui(pi: ExtensionAPI) {
       after?: Component,
     ): void => {
       const container = mode?.chatContainer;
-      const existing = activityUpdateComponents.get(member.id);
-      if (existing) {
-        const children: Component[] | undefined = container?.children;
-        if (after && children) {
-          const target = children.indexOf(existing);
-          const anchorIndex = children.indexOf(after);
-          if (target >= 0 && anchorIndex >= 0 && target !== anchorIndex + 1) {
-            children.splice(target, 1);
-            children.splice(children.indexOf(after) + 1, 0, existing);
-          }
-        }
-        return;
-      }
+      if (activityUpdateComponents.has(member.id)) return;
       // A mode switch can keep existing components rather than rebuild them.
       const component: Component = {
         render: (width: number) => renderActivityUpdateProjection(group, member, width),
@@ -2079,71 +2223,54 @@ export default function prettyTui(pi: ExtensionAPI) {
           : undefined,
       } as Component;
       activityUpdateComponents.set(member.id, component);
-      const index = after && container?.children ? container.children.indexOf(after) : -1;
-      if (index >= 0) {
-        container.children.splice(index + 1, 0, component);
-        return;
-      }
-      container?.addChild?.(component);
+      const children: Component[] | undefined = container?.children;
+      const preceding = after ? children?.indexOf(after) ?? -1 : -1;
+      const nextMember = group.members[group.members.indexOf(member) + 1];
+      const next = nextMember && activityUpdateComponents.get(nextMember.id);
+      const following = next ? children?.indexOf(next) ?? -1 : -1;
+      if (children && preceding >= 0) children.splice(preceding + 1, 0, component);
+      else if (children && following >= 0) children.splice(following, 0, component);
+      else container?.addChild?.(component);
     };
 
-    // Live cache misses arrive before the message's tools execute, so their
-    // members do not exist yet. Attach the notice once its first tool joins the
-    // group; this keeps it inside the tree instead of above it.
-    const flushPendingCacheNotices = (toolCallId: string): void => {
-      if (pendingCacheNotices.size === 0) return;
-      for (const [messageKey, pending] of [...pendingCacheNotices]) {
-        if (!pending.toolCallIds.includes(toolCallId)) continue;
-        pendingCacheNotices.delete(messageKey);
-        const anchorMember = activityTimeline.memberForTool(toolCallId);
-        if (!anchorMember) continue;
-        const member = activityTimeline.addUpdateAfterMember(
-          anchorMember.id, pending.key, pending.title, pending.content, "warning",
-        ) ?? activityTimeline.addStandaloneUpdate(
-          pending.key, pending.title, pending.content, "warning",
-        );
-        const group = activityTimeline.groupForMember(member.id);
-        if (!group) continue;
-        mountActivityUpdate(
-          cacheNoticeHost.current, group, member,
-          toolComponents.get(toolCallId),
-        );
-        refreshActivityGroup(group);
-        cacheNoticeHost.current?.ui?.requestRender?.();
+    const addProviderNotice = (
+      mode: any, key: string, title: string, content: string, anchor?: ActivityMember,
+    ): Component | undefined => {
+      const member = (anchor && activityTimeline.addUpdateAfterMember(anchor.id, key, title, content, "warning")) ??
+        activityTimeline.addStandaloneUpdate(key, title, content, "warning");
+      const group = activityTimeline.groupForMember(member.id);
+      if (!group) return undefined;
+      const after = anchor?.toolCallId ? mode.pendingTools?.get(anchor.toolCallId) ?? toolComponents.get(anchor.toolCallId)
+        : anchor?.messageKey ? thinkingComponents.get(anchor.messageKey) : undefined;
+      mountActivityUpdate(mode, group, member, after);
+      refreshActivityGroup(group);
+      mode.ui?.requestRender?.();
+      return activityUpdateComponents.get(member.id);
+    };
+
+    // Pi can emit both diagnostics before the assistant's tools enter the timeline.
+    flushDeferredProviderNotices = (toolCallId) => {
+      if (!pendingProviderNotices.size) return;
+      const anchor = toolCallId ? activityTimeline.memberForTool(toolCallId) : undefined;
+      if (toolCallId && !anchor) return;
+      for (const [key, pending] of pendingProviderNotices) {
+        if (toolCallId && !pending.toolCallIds.includes(toolCallId)) continue;
+        pendingProviderNotices.delete(key);
+        addProviderNotice(pending.mode, key, pending.title, pending.content, anchor);
       }
     };
-    flushDeferredCacheNotices = flushPendingCacheNotices;
 
-    const patchedAddCacheMissNotice = function (this: any, miss: any) {
-      if (!this.chatContainer?.addChild) {
-        return originalAddCacheMissNotice.call(this, miss);
-      }
-      // Let Pi decide thresholds, formatting and cause labels. Capture its
-      // native nodes rather than duplicating cache heuristics or matching text.
+    const captureProviderNotice = (mode: any, renderNotice: (host: any) => void): string => {
       const nativeNodes: Component[] = [];
-      const captureHost = Object.create(this);
-      captureHost.chatContainer = Object.create(this.chatContainer);
-      captureHost.chatContainer.addChild = (node: Component) => nativeNodes.push(node);
-      originalAddCacheMissNotice.call(captureHost, miss);
-      const text = nativeNodes.flatMap((node) => node.render(4096))
+      const host = Object.create(mode);
+      host.chatContainer = Object.create(mode.chatContainer);
+      host.chatContainer.addChild = (node: Component) => nativeNodes.push(node);
+      renderNotice(host);
+      return nativeNodes.flatMap((node) => node.render(4096))
         .map((line) => stripTerminalSequences(line).trim()).filter(Boolean).join("\n");
-      if (!text) return;
+    };
 
-      // Rebuilds have already restored the *whole* branch. Use the assistant
-      // physically preceding this insertion, not currentGroup() (the last one).
-      const children: any[] = this.chatContainer.children ?? [];
-      let message: any = cacheMessageContexts.get(this);
-      for (let index = children.length - 1; !message && index >= 0; index--) {
-        const child = children[index];
-        if (cacheNoticeOwners.has(child)) { message = cacheNoticeOwners.get(child); break; }
-        if (child instanceof ToolExecutionComponent) continue;
-        if (child instanceof AssistantMessageComponent) { message = (child as any).lastMessage; break; }
-        break; // never cross a user/custom/compaction boundary
-      }
-      // Live Pi may have inserted a provider diagnostic after the assistant.
-      if (!message && this.streamingComponent && children.includes(this.streamingComponent)) {
-        message = this.streamingMessage;
-      }
+    const projectProviderNotice = (mode: any, kind: "cache-miss" | "reasoning-drop", text: string, message: any) => {
       let anchor: ActivityMember | undefined;
       const calls = messageContentItems(message).filter((item: any) => item.type === "toolCall");
       for (let index = calls.length - 1; index >= 0; index--) {
@@ -2154,32 +2281,45 @@ export default function prettyTui(pi: ExtensionAPI) {
         anchor = activityTimeline.memberForThinking(assistantMessageKey(message));
       }
       const key = message
-        ? `cache-miss:${assistantMessageKey(message)}`
-        : `runtime:cache-miss:${++activityUpdateSequence}`;
+        ? `${kind}:${assistantMessageKey(message)}`
+        : `runtime:${kind}:${++activityUpdateSequence}`;
       const [title, ...details] = text.split("\n");
       const content = details.join("\n");
-      cacheNoticeHost.current = this;
       if (!anchor && calls.length > 0) {
-        // The tools have not started yet: their group does not exist. Defer so
-        // the notice lands after the tool instead of floating above the tree.
-        pendingCacheNotices.set(key, {
-          key, title, content, toolCallIds: calls.map((call: any) => call.id),
-        });
-        return;
+        pendingProviderNotices.set(key, { mode, title, content, toolCallIds: calls.map((call: any) => call.id) });
+        return undefined;
       }
-      const member = (anchor && activityTimeline.addUpdateAfterMember(
-        anchor.id, key, title, content, "warning",
-      )) || activityTimeline.addStandaloneUpdate(key, title, content, "warning");
-      const group = activityTimeline.groupForMember(member.id);
-      if (!group) return;
-      mountActivityUpdate(
-        this, group, member,
-        anchor?.toolCallId ? toolComponents.get(anchor.toolCallId) : undefined,
-      );
-      const component = activityUpdateComponents.get(member.id);
+      const component = addProviderNotice(mode, key, title, content, anchor);
       if (component && message) cacheNoticeOwners.set(component, message);
-      refreshActivityGroup(group);
-      this.ui?.requestRender?.();
+      return component;
+    };
+
+    const patchedMaybeShowThinkingDropNotice = function (this: any, message: any) {
+      if (!this.chatContainer?.addChild) return originalMaybeShowThinkingDropNotice.call(this, message);
+      const text = captureProviderNotice(this, (host) => originalMaybeShowThinkingDropNotice.call(host, message));
+      if (text) projectProviderNotice(this, "reasoning-drop", text, message);
+    };
+
+    const patchedAddCacheMissNotice = function (this: any, miss: any) {
+      if (!this.chatContainer?.addChild) return originalAddCacheMissNotice.call(this, miss);
+      const text = captureProviderNotice(this, (host) => originalAddCacheMissNotice.call(host, miss));
+      if (!text) return;
+
+      // A rebuild may have restored later groups already. Use the assistant
+      // that owns this notice and stop at any intervening transcript entry.
+      const children: any[] = this.chatContainer.children ?? [];
+      let message: any = cacheMessageContexts.get(this);
+      for (let index = children.length - 1; !message && index >= 0; index--) {
+        const child = children[index];
+        if (cacheNoticeOwners.has(child)) { message = cacheNoticeOwners.get(child); break; }
+        if (child instanceof ToolExecutionComponent) continue;
+        if (child instanceof AssistantMessageComponent) { message = (child as any).lastMessage; break; }
+        break;
+      }
+      if (!message && this.streamingComponent && children.includes(this.streamingComponent)) {
+        message = this.streamingMessage;
+      }
+      projectProviderNotice(this, "cache-miss", text, message);
     };
 
     interactiveModePrototype[toolsExpansionPatchKey] = {
@@ -2207,6 +2347,8 @@ export default function prettyTui(pi: ExtensionAPI) {
       patchedAddCacheMissNotice,
       originalMaybeShowCacheMissNotice,
       patchedMaybeShowCacheMissNotice,
+      originalMaybeShowThinkingDropNotice,
+      patchedMaybeShowThinkingDropNotice,
       originalAddMessageToChat,
       patchedAddMessageToChat,
     };
@@ -2220,6 +2362,9 @@ export default function prettyTui(pi: ExtensionAPI) {
     interactiveModePrototype.showWarning = patchedShowWarning;
     interactiveModePrototype.showError = patchedShowError;
     if (typeof originalShowExtensionError === "function") interactiveModePrototype.showExtensionError = patchedShowExtensionError;
+    if (typeof originalMaybeShowThinkingDropNotice === "function") {
+      interactiveModePrototype.maybeShowThinkingDropNotice = patchedMaybeShowThinkingDropNotice;
+    }
     if (typeof originalAddCacheMissNotice === "function") {
       interactiveModePrototype.addCacheMissNotice = patchedAddCacheMissNotice;
       if (typeof originalMaybeShowCacheMissNotice === "function") {
@@ -2231,6 +2376,7 @@ export default function prettyTui(pi: ExtensionAPI) {
     }
 
     pi.on("session_shutdown", () => {
+      pendingProviderNotices.clear();
       fullscreenTui = false;
       errorChatContainer = undefined;
       indexedChildren = undefined;
@@ -2277,6 +2423,9 @@ export default function prettyTui(pi: ExtensionAPI) {
       if (patch.patchedMaybeShowCacheMissNotice === interactiveModePrototype.maybeShowCacheMissNotice) {
         interactiveModePrototype.maybeShowCacheMissNotice = patch.originalMaybeShowCacheMissNotice;
       }
+      if (patch.patchedMaybeShowThinkingDropNotice === interactiveModePrototype.maybeShowThinkingDropNotice) {
+        interactiveModePrototype.maybeShowThinkingDropNotice = patch.originalMaybeShowThinkingDropNotice;
+      }
       if (patch.patchedAddMessageToChat === interactiveModePrototype.addMessageToChat) {
         interactiveModePrototype.addMessageToChat = patch.originalAddMessageToChat;
       }
@@ -2293,6 +2442,7 @@ export default function prettyTui(pi: ExtensionAPI) {
         interactiveModePrototype.showExtensionError === patch.originalShowExtensionError &&
         interactiveModePrototype.addCacheMissNotice === patch.originalAddCacheMissNotice &&
         interactiveModePrototype.maybeShowCacheMissNotice === patch.originalMaybeShowCacheMissNotice &&
+        interactiveModePrototype.maybeShowThinkingDropNotice === patch.originalMaybeShowThinkingDropNotice &&
         interactiveModePrototype.addMessageToChat === patch.originalAddMessageToChat
       ) {
         delete interactiveModePrototype[toolsExpansionPatchKey];
@@ -2423,6 +2573,11 @@ export default function prettyTui(pi: ExtensionAPI) {
   const codeBlockRegionsKey = Symbol("pretty-tui.code-block-regions");
   const transcriptMarkdownStateKey = Symbol("pretty-tui.transcript-markdown-state");
   if (!markdownPrototype[codeBlockPatchKey]) {
+    // Pi 1.5 reuses rendered top-level blocks while text streams. Keep copy
+    // descriptors with each native block's highlighting-cache identity, weakly,
+    // so reused pixels retain their hit regions without disabling that cache.
+    const blockCopyDescriptors = new WeakMap<object, { generation: number; blocks: any[] }>();
+    let copyRenderGeneration = 0;
     const originalInvalidate = markdownPrototype.invalidate;
     const originalRender = markdownPrototype.render;
     const originalRenderToken = markdownPrototype.renderToken;
@@ -2436,9 +2591,24 @@ export default function prettyTui(pi: ExtensionAPI) {
       return originalInvalidate.call(this);
     };
 
-    const patchedRender = function (this: any, width: number): string[] {
+    const copyRows = new WeakMap<object, { source: readonly string[]; padding: number; lines: readonly string[] }>();
+    const selectableMarkdown = (owner: any, source: readonly string[]) => {
+      if (!selectionMetadataActive()) return source;
+      const padding = Math.max(0, Number(owner.paddingX) || 0);
+      if (!padding) return source;
+      const cached = copyRows.get(owner);
+      if (cached?.source === source && cached.padding === padding) return cached.lines;
+      const lines = source.map(line => {
+        const width = visibleWidth(line);
+        return selectableRow(line, width, [[Math.min(padding, width), Math.max(Math.min(padding, width), width - padding)]]);
+      });
+      copyRows.set(owner, { source, padding, lines });
+      return lines;
+    };
+
+    const patchedRender = function (this: any, width: number): readonly string[] {
       const scoped = transcriptMarkdownActive();
-      mouseClickHitTests.set(this, (event) => fullscreenTui &&
+      mouseClickHitTests.set(this, (event) => codeBlockCopyEnabled && fullscreenTui &&
         this[transcriptMarkdownStateKey] === true &&
         (this[codeBlockRegionsKey] ?? []).some((region: any) =>
           event.y === region.y && event.x >= region.xStart && event.x < region.xEnd));
@@ -2452,14 +2622,22 @@ export default function prettyTui(pi: ExtensionAPI) {
 
       const needsRender =
         !this.cachedLines || this.cachedText !== this.text || this.cachedWidth !== width;
-      if (needsRender) this[codeBlockCollectionKey] = [];
+      if (needsRender) this[codeBlockCollectionKey] = Object.assign([], { generation: ++copyRenderGeneration });
 
       const lines = originalRender.call(this, width);
-      if (!needsRender) return lines;
+      if (!needsRender) return selectableMarkdown(this, lines);
 
       const regions: Array<{ xStart: number; xEnd: number; y: number; code: string }> = [];
       let searchFrom = 0;
-      for (const block of this[codeBlockCollectionKey] ?? []) {
+      const nativeBlocks = this.blocks?.deref();
+      const nativeTokens = this.cachedTokens?.deref()?.tokens;
+      const copyBlocks = nativeBlocks && nativeTokens
+        ? nativeTokens.flatMap((token: any) => {
+            const block = nativeBlocks.get(token.raw);
+            return block ? blockCopyDescriptors.get(block.highlightedCode)?.blocks ?? [] : [];
+          })
+        : this[codeBlockCollectionKey] ?? [];
+      for (const block of copyBlocks) {
         let headerLine = -1;
         for (let lineIndex = searchFrom; lineIndex < lines.length; lineIndex += 1) {
           const renderedLine = lines[lineIndex] ?? "";
@@ -2483,7 +2661,7 @@ export default function prettyTui(pi: ExtensionAPI) {
       }
       this[codeBlockRegionsKey] = regions;
       delete this[codeBlockCollectionKey];
-      return lines;
+      return selectableMarkdown(this, lines);
     };
 
     const patchedRenderToken = function (
@@ -2505,36 +2683,20 @@ export default function prettyTui(pi: ExtensionAPI) {
           return lines;
         };
         const headingStyle = (text: string) => this.theme.heading(text);
-        const foregroundLuminance = (styled: string): number | undefined => {
-          const trueColor = /\x1b\[38;2;(\d+);(\d+);(\d+)m/.exec(styled);
-          if (!trueColor) return undefined;
-          const [, red, green, blue] = trueColor.map(Number);
-          return red * 0.2126 + green * 0.7152 + blue * 0.0722;
-        };
-        const defaultLuminance = foregroundLuminance(this.applyDefaultStyle("M"));
-        const headingLuminance = foregroundLuminance(headingStyle("M"));
-        const darkTheme =
-          defaultLuminance !== undefined
-            ? defaultLuminance >= 128
-            : (headingLuminance ?? 255) >= 160;
-        const whiteStyle = (text: string) => `\x1b[97m${text}\x1b[39m`;
+        // Descending emphasis: framed H1, underlined H2, bold H3,
+        // plain H4, decorative H5, and quote-colored italic H6.
         const titleStyle =
-          level === 1 || level === 3
+          level === 1 || level === 2
             ? (text: string) => headingStyle(this.theme.bold(this.theme.underline(text)))
-            : level === 2
-              ? (text: string) =>
-                  (darkTheme ? whiteStyle : headingStyle)(
-                    this.theme.bold(this.theme.underline(text)),
-                  )
-              : level === 4
-                ? (text: string) => headingStyle(this.theme.bold(text))
-                : level === 5
-                  ? headingStyle
-                  : (text: string) => this.theme.quote(this.theme.italic(text));
-        const titleContext = {
+            : level === 3
+              ? (text: string) => headingStyle(this.theme.bold(text))
+              : level === 4 || level === 5
+                ? headingStyle
+                : (text: string) => this.theme.quote(this.theme.italic(text));
+        const titleContext = withNativeEmphasis({
           applyText: titleStyle,
           stylePrefix: this.getStylePrefix(titleStyle),
-        };
+        });
         const title = this.renderInlineTokens(token.tokens || [], titleContext);
 
         if (level === 1 && maxWidth >= 6) {
@@ -2554,17 +2716,6 @@ export default function prettyTui(pi: ExtensionAPI) {
             }),
             frameStyle(`╚${"═".repeat(frameWidth - 2)}╝`),
           ];
-          return addHeadingSpacing(lines);
-        }
-
-        if (level === 2) {
-          // Reverse only the rendered title cells: the theme's heading color
-          // becomes a compact, content-width background label with no frame.
-          const lines = wrapTextWithAnsi(title, maxWidth).map((line: string) =>
-            darkTheme
-              ? `\x1b[48;5;94m${line}\x1b[49m`
-              : `\x1b[107m\x1b[7m${line}\x1b[27m\x1b[49m`
-          );
           return addHeadingSpacing(lines);
         }
 
@@ -2588,7 +2739,10 @@ export default function prettyTui(pi: ExtensionAPI) {
       }
 
       if (token?.type !== "code") {
-        return originalRenderToken.call(this, token, width, nextTokenType, styleContext);
+        return [
+          ...originalRenderToken.call(this, token, width, nextTokenType, styleContext),
+          ...gapRowsAfterBlock(token?.type, nextTokenType),
+        ];
       }
 
       const maxWidth = Math.max(1, width);
@@ -2610,7 +2764,7 @@ export default function prettyTui(pi: ExtensionAPI) {
       }
 
       const copyLabel = "[Copy]";
-      const showCopyButton = fullscreenTui && maxWidth >= 18;
+      const showCopyButton = codeBlockCopyEnabled && fullscreenTui && maxWidth >= 18;
       const topSuffix = showCopyButton ? ` ${copyLabel} ╮` : "╮";
       const rawLanguage = typeof token.lang === "string" ? token.lang.trim() : "";
       const language = rawLanguage.split(/\s+/, 1)[0] || "code";
@@ -2641,24 +2795,32 @@ export default function prettyTui(pi: ExtensionAPI) {
         (showCopyButton ? this.theme.codeBlockBorder(` ${copyLabel} `) : "") + frameBorder("╮");
       const framedCodeWidth = Math.max(1, frameWidth - 4);
       const lines = [
-        styledTopRule,
-        ...codeLines.map((line) =>
-          frameBorder("│ ") +
-          line +
-          " ".repeat(Math.max(0, framedCodeWidth - visibleWidth(line))) +
-          frameBorder(" │")
-        ),
-        frameBorder(`╰${"─".repeat(Math.max(0, frameWidth - 2))}╯`),
+        selectableRow(styledTopRule, frameWidth, []),
+        ...codeLines.map((line) => selectableRow(
+          frameBorder("│ ") + line +
+          " ".repeat(Math.max(0, framedCodeWidth - visibleWidth(line))) + frameBorder(" │"),
+          frameWidth, [[2, frameWidth - 2]])),
+        selectableRow(frameBorder(`╰${"─".repeat(Math.max(0, frameWidth - 2))}╯`), frameWidth, []),
       ];
 
       if (showCopyButton && Array.isArray(this[codeBlockCollectionKey])) {
-        this[codeBlockCollectionKey].push({
+        const descriptor = {
           buttonStart,
           buttonWidth: visibleWidth(copyLabel),
           code,
           styledTopRule,
           topRule,
-        });
+        };
+        const collection = this[codeBlockCollectionKey] as any[] & { generation: number };
+        collection.push(descriptor);
+        if (this.blockHighlightedCode) {
+          let cached = blockCopyDescriptors.get(this.blockHighlightedCode);
+          if (!cached || cached.generation !== collection.generation) {
+            cached = { generation: collection.generation, blocks: [] };
+            blockCopyDescriptors.set(this.blockHighlightedCode, cached);
+          }
+          cached.blocks.push(descriptor);
+        }
       }
       if (nextTokenType && nextTokenType !== "space") lines.push("");
       return lines;
@@ -2674,7 +2836,7 @@ export default function prettyTui(pi: ExtensionAPI) {
         delete this[codeBlockRegionsKey];
         return originalHandleMouse?.call(this, event);
       }
-      if (event.button === "left" && (event.type === "press" || event.type === "click")) {
+      if (codeBlockCopyEnabled && fullscreenTui && event.button === "left" && (event.type === "press" || event.type === "click")) {
         const region = (this[codeBlockRegionsKey] ?? []).find(
           (candidate: any) =>
             event.y === candidate.y && event.x >= candidate.xStart && event.x < candidate.xEnd,
@@ -2743,7 +2905,11 @@ export default function prettyTui(pi: ExtensionAPI) {
       this.theme.listBullet = (marker: string) =>
         originalListBullet(marker.replace(/^- /, "• "));
       try {
-        return originalRenderList.call(this, token, depth, width, styleContext);
+        if (!transcriptMarkdownActive()) {
+          return originalRenderList.call(this, token, depth, width, styleContext);
+        }
+        return renderSpacedList(token, (singleItemList) =>
+          originalRenderList.call(this, singleItemList, depth, width, styleContext));
       } finally {
         this.theme.listBullet = originalListBullet;
       }
@@ -2758,6 +2924,37 @@ export default function prettyTui(pi: ExtensionAPI) {
         markdownPrototype.renderList = patch.originalRenderList;
       }
       if (patch) delete markdownPrototype[listPatchKey];
+    });
+  }
+
+  const inlineEmphasisPatchKey = Symbol.for("pretty-tui.inline-emphasis");
+  if (config.markdownEmphasis !== "native" && !markdownPrototype[inlineEmphasisPatchKey]) {
+    const originalRenderInlineTokens = markdownPrototype.renderInlineTokens;
+    const patchedRenderInlineTokens = function (
+      this: any,
+      tokens: InlineToken[],
+      styleContext?: InlineStyleContext,
+    ): string {
+      const theme = currentExtensionUi?.theme;
+      if (!transcriptMarkdownActive() || !assistantBodyMarkdown.has(this) || !theme?.fg) {
+        return originalRenderInlineTokens.call(this, tokens, styleContext);
+      }
+      return originalRenderInlineTokens.call(
+        this,
+        tokens,
+        themedInlineContext(tokens, styleContext ?? this.getDefaultInlineStyleContext(), theme),
+      );
+    };
+
+    markdownPrototype[inlineEmphasisPatchKey] = { originalRenderInlineTokens, patchedRenderInlineTokens };
+    markdownPrototype.renderInlineTokens = patchedRenderInlineTokens;
+
+    pi.on("session_shutdown", () => {
+      const patch = markdownPrototype[inlineEmphasisPatchKey];
+      if (patch?.patchedRenderInlineTokens === markdownPrototype.renderInlineTokens) {
+        markdownPrototype.renderInlineTokens = patch.originalRenderInlineTokens;
+      }
+      if (patch) delete markdownPrototype[inlineEmphasisPatchKey];
     });
   }
 
@@ -2791,56 +2988,81 @@ export default function prettyTui(pi: ExtensionAPI) {
     prefix: DisplayValue;
     continuation?: DisplayValue;
     content: DisplayValue;
+    singleLine?: boolean;
+    background?: (text: string) => string;
   };
 
   /**
    * Wrap content separately from its prefix. Text's normal word wrapping can
    * leave a bullet by itself and drops tree guides on continuation lines.
    */
-  const block = (rows: DisplayRow[]): Component => ({
+  const block = (rows: DisplayRow[]) => ({
     render(width: number): string[] {
       const rendered: string[] = [];
 
       for (const row of rows) {
         const prefix = typeof row.prefix === "function" ? row.prefix() : row.prefix;
         const content = typeof row.content === "function" ? row.content() : row.content;
+        if (row.singleLine) {
+          const inline = content.replace(/\r\n|\r|\n/g, " ");
+          rendered.push(truncateToWidth(prefix + inline, Math.max(1, width), "…"));
+          continue;
+        }
         const rawContinuation = row.continuation ?? " ".repeat(visibleWidth(prefix));
         const continuation = typeof rawContinuation === "function" ? rawContinuation() : rawContinuation;
         const prefixWidth = Math.max(visibleWidth(prefix), visibleWidth(continuation));
         const contentWidth = Math.max(1, width - prefixWidth);
         const wrapped = wrapTextWithAnsi(content || " ", contentWidth);
 
-        rendered.push(prefix + (wrapped[0] ?? ""));
-        for (const line of wrapped.slice(1)) rendered.push(continuation + line);
+        const paint = (line: string) => row.background
+          ? row.background(line + " ".repeat(Math.max(0, contentWidth - visibleWidth(line)))) : line;
+        const corner = renderMode === "clean" ? stripTerminalSequences(prefix).indexOf("└") : -1;
+        if (corner >= 0 && wrapped.length > 1) {
+          // Close the branch on the final physical row, not the first row of
+          // a logical source line that may wrap or contain explicit newlines.
+          const column = visibleWidth(stripTerminalSequences(prefix).slice(0, corner));
+          const guide = (symbol: string) => sliceByColumn(continuation, 0, column) +
+            defaultActivityTheme().fg("dim", symbol) +
+            sliceByColumn(continuation, column + 1, Math.max(0, visibleWidth(continuation) - column - 1));
+          rendered.push(prefix.replace("└", "│") + paint(wrapped[0] ?? ""));
+          for (let index = 1; index < wrapped.length; index++) {
+            rendered.push(guide(index === wrapped.length - 1 ? "└" : "│") + paint(wrapped[index]));
+          }
+        } else {
+          rendered.push(prefix + paint(wrapped[0] ?? ""));
+          for (const line of wrapped.slice(1)) rendered.push(continuation + paint(line));
+        }
       }
 
       return rendered;
     },
     invalidate() {},
-  });
+  } satisfies Component);
 
   type ToolStatus = "running" | "success" | "error";
   const setStatus = (context: any, status: ToolStatus) => {
     context.state.compactToolStatus = status;
   };
 
-  const callRow = (theme: any, name: string, detail: string, state: any): DisplayRow => ({
+  const callRow = (theme: any, name: string, detail: string, state: any, expanded = false): DisplayRow => ({
+    singleLine: renderMode === "clean" && !expanded,
     prefix: () => {
       const status = (state.compactToolStatus ?? "running") as ToolStatus;
       const color = status === "success" ? "success" : status === "error" ? "error" : "dim";
       if (renderMode === "compact") return name === "bash" ? theme.fg("toolTitle", "$ ") : "";
       return theme.fg(color, "● ");
     },
-    continuation: renderMode === "compact" && name !== "bash" ? "" : "  ",
+    continuation: renderMode === "clean" && expanded ? theme.fg("dim", "│ ") :
+      renderMode === "compact" && name !== "bash" ? "" : "  ",
     content: renderMode === "compact" ? theme.fg("muted", detail) :
       theme.fg("text", theme.bold(name)) +
       theme.fg("dim", "(") +
-      theme.fg("muted", detail) +
+      theme.fg(renderMode === "clean" && expanded ? "text" : "muted", detail) +
       theme.fg("dim", ")"),
   });
 
-  const call = (theme: any, name: string, detail: string, state: any) =>
-    block([callRow(theme, name, detail, state)]);
+  const call = (theme: any, name: string, detail: string, state: any, expanded = false) =>
+    block([callRow(theme, name, detail, state, expanded)]);
 
   const writeCall = (theme: any, name: string, path: string, content: string, expanded: boolean, state: any) => {
     const lines = content.replace(/\t/g, "    ").split("\n");
@@ -2850,7 +3072,7 @@ export default function prettyTui(pi: ExtensionAPI) {
     const shown = lines.slice(0, expanded ? total : 10);
     const remaining = total - shown.length;
     const rows: DisplayRow[] = [
-      callRow(theme, name, `${path} · ${total} ${total === 1 ? "line" : "lines"}`, state),
+      callRow(theme, name, `${path} · ${total} ${total === 1 ? "line" : "lines"}`, state, expanded),
     ];
 
     for (let index = 0; index < shown.length; index++) {
@@ -2871,28 +3093,6 @@ export default function prettyTui(pi: ExtensionAPI) {
     }
 
     return block(rows);
-  };
-
-  // Pi diffs encode the marker before the padded line number. Move it into
-  // its own column and keep the whole gutter out of content word wrapping.
-  const editDiffLayout = (theme: any, diff: string): ((line: string) => DisplayRow) => {
-    const parse = (line: string) => /^([ +\-]) *(\d+) (.*)$/.exec(line);
-    const numberWidth = diff.split("\n").reduce((width, line) => Math.max(width, parse(line)?.[2].length ?? 0), 1);
-    const gutterWidth = numberWidth + 3;
-    return (line) => {
-      const match = parse(line);
-      const marker = match?.[1] ?? (
-        line.startsWith("+") && !line.startsWith("+++") ? "+" :
-        line.startsWith("-") && !line.startsWith("---") ? "-" : " "
-      );
-      const color = marker === "+" ? "toolDiffAdded" : marker === "-" ? "toolDiffRemoved" : "toolDiffContext";
-      const gutter = match ? `${match[2].padStart(numberWidth)} ${marker} ` : " ".repeat(gutterWidth);
-      return {
-        prefix: theme.fg(color, gutter),
-        continuation: " ".repeat(gutterWidth),
-        content: theme.fg(color, match ? match[3] : /^\s+\.\.\.$/.test(line) ? "..." : line),
-      };
-    };
   };
 
   const result = (
@@ -2923,6 +3123,7 @@ export default function prettyTui(pi: ExtensionAPI) {
           prefix: theme.fg("dim", isLast ? "   └ " : "   │ ") + (layout?.prefix ?? ""),
           continuation: (isLast ? "     " : theme.fg("dim", "   │ ")) + (layout?.continuation ?? ""),
           content: layout?.content ?? outputStyle(shown[index] || " "),
+          background: layout?.background,
         });
       }
       if (omitted > 0) {
@@ -3379,13 +3580,12 @@ export default function prettyTui(pi: ExtensionAPI) {
           if (lines.length === 0) return lines;
           contentLines = lines[0] === "" ? lines.slice(1) : lines;
         }
-        decoratedContent = contentLines.map((line: string, index: number) =>
-          truncateToWidth(
-            (index === 0 ? childPrefix : continuation) + line,
-            Math.max(1, width),
-            "",
-          )
-        );
+        decoratedContent = contentLines.map((line: string, index: number) => {
+          const prefix = index === 0 ? childPrefix : continuation;
+          const rendered = truncateToWidth(prefix + line, Math.max(1, width), "");
+          return selectionMetadataActive()
+            ? selectableRow(rendered, visibleWidth(rendered), [[visibleWidth(prefix), visibleWidth(rendered)]]) : rendered;
+        });
         if (cacheable) {
           this[cleanChildRenderCacheKey] = {
             width,
@@ -3614,7 +3814,7 @@ export default function prettyTui(pi: ExtensionAPI) {
       const dimPhase = responseRunStartedAt !== undefined &&
         Math.floor(Math.max(0, Date.now() - responseRunStartedAt) / RUNNING_DOT_INTERVAL_MS) % 2 === 1;
       const color = currentActivity === "done"
-        ? collapsedDone ? "dim" : "success"
+        ? collapsedDone ? "dim" : "text"
         : dimPhase ? "dim" : "accent";
       return currentActivity !== "done" && !dimPhase
         ? runningColor(theme, "● ")
@@ -3625,7 +3825,7 @@ export default function prettyTui(pi: ExtensionAPI) {
       const currentActivity = typeof activity === "function" ? activity() : activity;
       const label = currentActivity === "done" ? "Done" : "Running";
       const color = label === "Done"
-        ? collapsedDone ? "dim" : "success"
+        ? collapsedDone ? "dim" : "text"
         : "accent";
       const detailColor = label === "Done" && collapsedDone ? "dim" : "text";
       const title = label === "Running"
@@ -3776,14 +3976,14 @@ export default function prettyTui(pi: ExtensionAPI) {
     return {
       render(width: number): string[] {
         const data = entry.data;
-        mouseClickHitTests.set(this, (event) => fullscreenTui && copyStart >= 0 &&
+        mouseClickHitTests.set(this, (event) => messageCopyEnabled && fullscreenTui && copyStart >= 0 &&
           event.y === 0 && event.x >= copyStart && event.x < copyStart + copyWidth);
         if (!data || width <= 0) return [];
         copyStart = -1;
         copyWidth = 0;
         const answer = data.answerEntryId ? responseAnswerTexts.get(data.answerEntryId) ?? "" : "";
         const copyLabel = "[Copy]";
-        const showCopy = fullscreenTui && Boolean(answer.trim()) && width >= 30;
+        const showCopy = messageCopyEnabled && fullscreenTui && Boolean(answer.trim()) && width >= 30;
         const duration = formatResponseDuration(data.durationMs);
         const statusText = data.outcome === "stopped"
           ? `⚠ Stopped after ${duration}`
@@ -3809,7 +4009,7 @@ export default function prettyTui(pi: ExtensionAPI) {
       },
       handleMouse(event: TuiMouseEvent) {
         if (
-          copyStart < 0 ||
+          !messageCopyEnabled || !fullscreenTui || copyStart < 0 ||
           event.button !== "left" ||
           (event.type !== "press" && event.type !== "click") ||
           event.y !== 0 ||
@@ -3896,6 +4096,7 @@ export default function prettyTui(pi: ExtensionAPI) {
     activityFallbackThemes.clear();
     activityUpdateComponents.clear();
     activityUpdateMarkdownComponents.clear();
+    pendingProviderNotices.clear();
     activityUpdateSequence = 0;
     assistantBoundaryKeys.clear();
     knownToolCallIds.clear();
@@ -4222,7 +4423,7 @@ export default function prettyTui(pi: ExtensionAPI) {
     if (toolCalls.length === 0) return false;
     for (const toolCall of toolCalls) {
       activityTimeline.addTool(toolCall.id, toolCall.name ?? "tool");
-      flushDeferredCacheNotices?.(toolCall.id);
+      flushDeferredProviderNotices?.(toolCall.id);
       if (!cleanRun.currentToolCallIds.includes(toolCall.id)) {
         cleanRun.currentToolCallIds.push(toolCall.id);
       }
@@ -4325,7 +4526,7 @@ export default function prettyTui(pi: ExtensionAPI) {
       return;
     }
     activityTimeline.addTool(event.toolCallId, event.toolName);
-    flushDeferredCacheNotices?.(event.toolCallId);
+    flushDeferredProviderNotices?.(event.toolCallId);
     if (!cleanRun.currentToolCallIds.includes(event.toolCallId)) {
       cleanRun.currentToolCallIds.push(event.toolCallId);
     }
@@ -4401,6 +4602,8 @@ export default function prettyTui(pi: ExtensionAPI) {
     }
 
     clearPendingToolActivities();
+    // Keep the notice visible if its planned tool never entered the timeline.
+    flushDeferredProviderNotices?.();
     // Finalize the last group after retries/compaction have definitely ended.
     finishCleanGroup("done");
     for (const group of cleanRun.groups) {
@@ -4509,7 +4712,7 @@ export default function prettyTui(pi: ExtensionAPI) {
     renderCall(args: any, theme: any, context: any) {
       if (hideCleanTool(context.toolCallId, context.expanded, context.executionStarted)) return cleanToolCall(theme, readLabel, context.toolCallId);
       const range = readLineRange(args.offset, args.limit);
-      return call(theme, readLabel, `${args.path}${range}`, context.state);
+      return call(theme, readLabel, `${args.path}${range}`, context.state, context.expanded);
     },
     renderResult(toolResult: any, options: any, theme: any, context: any) {
       const output = textContent(toolResult);
@@ -4545,9 +4748,9 @@ export default function prettyTui(pi: ExtensionAPI) {
         const detail = omitted > 0
           ? `${firstLine} … (${omitted} more ${omitted === 1 ? "line" : "lines"})`
           : firstLine;
-        return call(theme, bashLabel, detail, context.state);
+        return call(theme, bashLabel, detail, context.state, context.expanded);
       }
-      return call(theme, bashLabel, command, context.state);
+      return call(theme, bashLabel, command, context.state, context.expanded);
     },
     renderResult(toolResult: any, options: any, theme: any, context: any) {
       const output = textContent(toolResult);
@@ -4589,7 +4792,7 @@ export default function prettyTui(pi: ExtensionAPI) {
     renderCall(args: any, theme: any, context: any) {
       if (hideCleanTool(context.toolCallId, context.expanded, context.executionStarted)) return cleanToolCall(theme, editLabel, context.toolCallId);
       const count = Array.isArray(args.edits) ? ` · ${args.edits.length} changes` : "";
-      return call(theme, editLabel, `${args.path}${count}`, context.state);
+      return call(theme, editLabel, `${args.path}${count}`, context.state, context.expanded);
     },
     renderResult(toolResult: any, options: any, theme: any, context: any) {
       const output = textContent(toolResult);
@@ -4619,7 +4822,7 @@ export default function prettyTui(pi: ExtensionAPI) {
           if (line.startsWith("-") && !line.startsWith("---")) return theme.fg("toolDiffRemoved", line);
           return theme.fg("toolDiffContext", line);
         },
-        !failed && diff ? editDiffLayout(theme, diff) : undefined,
+        !failed && diff ? editDiffLayout(theme, diff, context.args?.path) : undefined,
       );
     },
   } as any);
@@ -4633,11 +4836,11 @@ export default function prettyTui(pi: ExtensionAPI) {
       if (hideCleanTool(context.toolCallId, context.expanded, context.executionStarted)) return cleanToolCall(theme, writeLabel, context.toolCallId);
       const content = typeof args.content === "string" ? args.content : "";
       const path = String(args.path ?? "");
-      if (useCompactToolView(context.toolCallId, context.expanded)) {
+      if (renderMode === "clean" || useCompactToolView(context.toolCallId, context.expanded)) {
         const lines = content.replace(/\t/g, "    ").split("\n");
         while (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
         const total = lines.length;
-        return call(theme, writeLabel, `${path} · ${total} ${total === 1 ? "line" : "lines"}`, context.state);
+        return call(theme, writeLabel, `${path} · ${total} ${total === 1 ? "line" : "lines"}`, context.state, context.expanded);
       }
       return writeCall(theme, writeLabel, path, content, context.expanded, context.state);
     },
@@ -4646,6 +4849,33 @@ export default function prettyTui(pi: ExtensionAPI) {
       if (hideCleanTool(context.toolCallId, options.expanded, context.executionStarted)) return hiddenToolResult(context, options, output);
       if (options.isPartial) return partialResult(context, theme, "Writing…");
       const failed = completeStatus(context);
+      if (renderMode === "clean") {
+        if (failed) return result(theme, "Write failed", output, options.expanded, true);
+        const status = output ? `Written · ${output}` : "Written";
+        const rows: DisplayRow[] = [{
+          prefix: theme.fg("dim", "└  "), continuation: "   ",
+          content: theme.fg("toolOutput", status),
+        }];
+        if (options.expanded) {
+          const content = typeof context.args?.content === "string" ? context.args.content : "";
+          const source = content.replace(/\r\n|\r/g, "\n").replace(/\t/g, "    ").split("\n");
+          // A final newline terminates the last line; additional blank lines
+          // are actual file content and retain their own line numbers.
+          if (source.at(-1) === "") source.pop();
+          let highlighted: string[];
+          try { highlighted = highlightCode(source.join("\n"), getLanguageFromPath(String(context.args?.path ?? ""))); }
+          catch { highlighted = source; }
+          const digits = String(source.length).length;
+          for (let index = 0; index < source.length; index++) {
+            rows.push({
+              prefix: theme.fg("dim", index === source.length - 1 ? "   └ " : "   │ ") + theme.fg("dim", `${String(index + 1).padStart(digits)} `),
+              continuation: (index === source.length - 1 ? "     " : theme.fg("dim", "   │ ")) + " ".repeat(digits + 1),
+              content: highlighted[index] ?? source[index],
+            });
+          }
+        }
+        return block(rows);
+      }
       return result(
         theme,
         failed ? output.split("\n")[0] || "Write failed" : "Written",
@@ -4665,7 +4895,7 @@ export default function prettyTui(pi: ExtensionAPI) {
       if (hideCleanTool(context.toolCallId, context.expanded, context.executionStarted)) return cleanToolCall(theme, grepLabel, context.toolCallId);
       const where = args.path ? ` · ${args.path}` : "";
       const glob = args.glob ? ` · ${args.glob}` : "";
-      return call(theme, grepLabel, `${args.pattern}${where}${glob}`, context.state);
+      return call(theme, grepLabel, `${args.pattern}${where}${glob}`, context.state, context.expanded);
     },
     renderResult(toolResult: any, options: any, theme: any, context: any) {
       const output = textContent(toolResult);
@@ -4684,7 +4914,7 @@ export default function prettyTui(pi: ExtensionAPI) {
     renderShell: "self",
     renderCall(args: any, theme: any, context: any) {
       if (hideCleanTool(context.toolCallId, context.expanded, context.executionStarted)) return cleanToolCall(theme, findLabel, context.toolCallId);
-      return call(theme, findLabel, `${args.pattern}${args.path ? ` · ${args.path}` : ""}`, context.state);
+      return call(theme, findLabel, `${args.pattern}${args.path ? ` · ${args.path}` : ""}`, context.state, context.expanded);
     },
     renderResult(toolResult: any, options: any, theme: any, context: any) {
       const output = textContent(toolResult);
@@ -4703,7 +4933,7 @@ export default function prettyTui(pi: ExtensionAPI) {
     renderShell: "self",
     renderCall(args: any, theme: any, context: any) {
       if (hideCleanTool(context.toolCallId, context.expanded, context.executionStarted)) return cleanToolCall(theme, lsLabel, context.toolCallId);
-      return call(theme, lsLabel, args.path ?? ".", context.state);
+      return call(theme, lsLabel, args.path ?? ".", context.state, context.expanded);
     },
     renderResult(toolResult: any, options: any, theme: any, context: any) {
       const output = textContent(toolResult);

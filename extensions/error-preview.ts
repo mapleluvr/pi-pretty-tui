@@ -13,12 +13,13 @@ export function renderErrorPreview(
   count: number,
   compact: boolean,
   padding = 0,
+  expanded = false,
 ): string[] {
   const limited = raw.length > ERROR_PREVIEW_MAX_CHARS;
   const prefix = limited ? raw.slice(0, ERROR_PREVIEW_MAX_CHARS).replace(/[\uD800-\uDBFF]$/u, "") : raw;
   // A clipped terminal sequence can survive the host's sequence stripper.
   const text = stripTerminalSequences(prefix).replace(/\x1b[^\n\r]*|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/gu, "");
-  const counter = count > 1 ? ` ×${count}` : "";
+  const counter = expanded ? " [Collapse]" : count > 1 ? ` [×${count}]` : "";
   let indent = " ".repeat(Math.min(padding, Math.max(0, width - 1)));
   let styled = theme.fg("error", `Error: ${text}`);
   if (format !== "native") {
@@ -35,7 +36,8 @@ export function renderErrorPreview(
   const omitted = limited || rows.length > MAX_ROWS;
   if (omitted) {
     rows.length = Math.min(rows.length, MAX_ROWS - 1);
-    const indicator = `${count > 1 ? `×${count} · ` : ""}… /pretty-tui save-error`;
+    const countPrefix = expanded ? "[Collapse] · " : count > 1 ? `[×${count}] · ` : "";
+    const indicator = `${countPrefix}… /pretty-tui save-error`;
     rows.push(theme.fg("dim", truncateToWidth(indicator, Math.max(1, width), "")));
   }
   return [
