@@ -1,7 +1,7 @@
 // Actual Pi loader and transcript components, isolated from global settings.
 // PI_HOST_MODULE can select the locally installed Pi dist/index.js.
 import assert from "node:assert/strict";
-import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -23,6 +23,8 @@ let savedErrorPath;
 try {
   const pretty = join(temp, "pretty");
   await cp(resolve("extensions"), pretty, { recursive: true });
+  await mkdir(join(temp, "node_modules"));
+  await symlink(resolve("node_modules/proper-lockfile"), join(temp, "node_modules/proper-lockfile"), "junction");
   await mkdir(process.env.PI_CODING_AGENT_DIR, { recursive: true });
   await writeFile(join(process.env.PI_CODING_AGENT_DIR, "pretty-tui.json"), JSON.stringify({ mode: "clean" }));
   const settingsManager = SettingsManager.inMemory();

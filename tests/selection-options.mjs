@@ -45,9 +45,12 @@ try{
  assert.equal(config().selectionCopy,true);assert.equal(notices.at(-1).type,'warning');native();
  await stop();boot();enabled();
  await commands.get('pretty-tui').handler('disable',ctx);native();assert.equal(config().enabled,false);
- // Configuring this option while the extension is disabled must not activate it.
- await commands.get('pretty-tui').handler('selection-copy on',ctx);native();
+ const disabledSettings=config(),disabledReloads=reloads;
+ await commands.get('pretty-tui').handler('selection-copy off',ctx);native();
+ assert.deepEqual(config(),disabledSettings);assert.equal(reloads,disabledReloads);
  await commands.get('pretty-tui').handler('enable',ctx);enabled();
+ assert.deepEqual(config(),{...disabledSettings,enabled:true});
+ assert.ok(commands.get('pretty-tui').getArgumentCompletions('compact'));
  await stop();writeFileSync(path,JSON.stringify({selectionCopy:'true'}));boot();native();
  const count=reloads;await commands.get('pretty-tui').handler('selection-copy maybe',ctx);
  assert.equal(notices.at(-1).type,'error');assert.equal(reloads,count);
@@ -82,12 +85,29 @@ try{
   assert.equal(config()[key],true);assert.equal(notices.at(-1).type,'warning');
   await stop();boot();
   await commands.get('pretty-tui').handler('disable',ctx);native();
-  await commands.get('pretty-tui').handler(`${command} off`,ctx);native();assert.equal(config()[key],false);
+  const disabled=config(),disabledCount=reloads;
+  await commands.get('pretty-tui').handler(`${command} off`,ctx);native();
+  assert.deepEqual(config(),disabled);assert.equal(reloads,disabledCount);
+  assert.match(notices.at(-1).message,/\/pretty-tui enable/);
   await commands.get('pretty-tui').handler('enable',ctx);enabled();
  }
  await stop();writeFileSync(path,JSON.stringify({messageCopy:'false',codeBlockCopy:0}));boot();
  await commands.get('pretty-tui').handler('status',ctx);
  assert.match(notices.at(-1).message,/message copy: on · code block copy: on · selection copy: off/);
+ // Background is configurable in clean, but only paints compact and full cards.
+ assert.match(notices.at(-1).message,/card background: on/);
+ assert.deepEqual(commands.get('pretty-tui').getArgumentCompletions('back').map(x=>x.value),['background on','background off']);
+ const initial=config(),initialReloads=reloads;
+ await commands.get('pretty-tui').handler('',{...ctx,ui:{...ctx.ui,async select(title,items){
+  const item=items.find(item=>item.startsWith('Card background'));
+  assert.match(item,/on · compact and full modes/);
+  return item;
+ }}});
+ assert.deepEqual(config(),{...initial,cardBackground:false});assert.equal(reloads,initialReloads+1);
+ await commands.get('pretty-tui').handler('status',ctx);
+ assert.match(notices.at(-1).message,/mode: clean · card background: off/);
+ await commands.get('pretty-tui').handler('background on',ctx);
+ assert.deepEqual(config(),{...initial,cardBackground:true});assert.equal(reloads,initialReloads+2);
  // Navigation alone never saves settings or reloads the host.
  const navigationBefore=config(),navigationReloads=reloads;
  const choices=['Copy settings','Back','Copy settings',undefined];
@@ -96,7 +116,7 @@ try{
   seen.push(title);
   if(title==='pi-pretty-tui settings'){
    assert.ok(!items.some(item=>/^(Message copy|Code block copy|Selection copy)/.test(item)));
-   assert.equal(items.length,5);
+   assert.equal(items.length,6);
   }else{
    assert.equal(title,'Copy settings');assert.equal(items.length,4);assert.ok(items.includes('Back'));
   }
@@ -104,5 +124,32 @@ try{
  }}});
  assert.deepEqual(seen,['pi-pretty-tui settings','Copy settings','pi-pretty-tui settings','Copy settings']);
  assert.deepEqual(config(),navigationBefore);assert.equal(reloads,navigationReloads);
+ // Another window saves after this instance has loaded its own settings.
+ for (const [command, patch] of [
+  ['selection-copy on', {selectionCopy:true}], ['message-copy off', {messageCopy:false}],
+  ['background off', {cardBackground:false}], ['code-block-copy off', {codeBlockCopy:false}], ['compact', {mode:'compact'}],
+  ['disable', {enabled:false}], ['enable', {enabled:true}],
+ ]) {
+  await stop();
+  writeFileSync(path, JSON.stringify({mode:'clean', removedByOtherWindow:true}));
+  boot();
+  const latest = {mode:'full', enabled:command !== 'enable', markdownEmphasis:'native', custom:{keep:42}};
+  writeFileSync(path, JSON.stringify(latest));
+  await commands.get('pretty-tui').handler(command, ctx);
+  assert.deepEqual(config(), {...latest, ...patch}, command + " overwrote another window's settings");
+ }
+ await stop();
+ rmSync(path);
+ boot();
+ const noReload = {...ctx, async reload(){}};
+ const save = commands.get('pretty-tui').handler;
+ await Promise.all(['full','message-copy off','selection-copy on'].map(command => save(command, noReload)));
+ assert.deepEqual(config(), {mode:'full', messageCopy:false, selectionCopy:true});
+ const broken = '{"mode":"clean",';
+ writeFileSync(path, broken);
+ await save('selection-copy off', ctx);
+ assert.equal(notices.at(-1).type, 'error');
+ assert.equal(readFileSync(path, 'utf8'), broken);
+ console.log('Cross-window settings preserved for mode, enable/disable and all copy options.');
  console.log('Copy options passed: default on, independent persistence, commands, menu, completions, reload failure, disabled extension and malformed config.');
 }finally{await stop();native();rmSync(dir,{recursive:true,force:true})}

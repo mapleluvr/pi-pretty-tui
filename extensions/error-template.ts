@@ -123,4 +123,3 @@ export function compactRetryLabel(raw: string): string {
     .trim();
   return base || "Transient error";
 }
-

@@ -36,9 +36,12 @@ clean 和 compact 中，扩展调用 `ctx.ui.notify(message, "info")`（或省�
 | `/pretty-tui compact` | 切换到 compact |
 | `/pretty-tui full` | 切换到 full |
 | `/pretty-tui enable` / `/pretty-tui disable` | 启用或禁用插件，并自动重载 |
+| `/pretty-tui background on` / `/pretty-tui background off` | 开启或关闭 compact 和 full 的卡片底色，并自动重载 |
 | `/pretty-tui status` | 查看当前设置 |
 
-设置会持久保存。禁用插件后恢复 Pi 原生外观。
+**Card background** 默认开启。关闭后，compact 和 full 的卡片使用终端背景，保留边框和文字颜色。clean 下也可以调整这个选项，切换到 compact 或 full 后才能看到效果。
+
+禁用插件后，Pi 恢复原生外观，已有设置会保留。此时菜单只显示 **Enabled — off**，可用命令只有 `/pretty-tui enable` 和 `/pretty-tui status`。重新启用后，原有设置会恢复生效，也可以继续修改。
 
 ### 重复错误
 
@@ -101,7 +104,7 @@ regular 非全屏模式由终端处理选择与复制，开启此选项也不会
 
 ## 必要说明
 
-- 当前已在 **Pi 1.6.0** 上测试；未来 Pi 更新可能需要适配。
+- 当前已在 **Pi 1.10.0** 上测试；未来 Pi 更新可能需要适配。
 - 保留 Pi 原生输入行为和工具执行逻辑，包括第三方工具实现。
 - 嵌套工具的文本详情会随会话保存以便恢复，内容可能截断；会话文件可能包含工具输出中的敏感信息。
 - 版本变更与贡献者致谢见 [Releases](https://github.com/ykn0309/pi-pretty-tui/releases)。
