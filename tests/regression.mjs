@@ -545,6 +545,31 @@ const counts = (visible) => visible.map(({ output }) => Number(/Done\((\d+) tool
   assert.equal(started.hasWork(started.currentGroup()), true);
 }
 
+// A long retry prefix must stay cheap even when every member asks whether
+// the group has work or needs its own row in the expanded activity tree.
+{
+  const timeline = new ActivityTimeline();
+  const retries = Array.from({ length: 128 }, (_, i) => timeline.addRetry(`retry:${i}`, "fetch failed", "fetch"));
+  const group = timeline.currentGroup();
+  assert.equal(timeline.hasWork(group), false);
+  timeline.addTool("after-retries", "read");
+  let reads = 0;
+  group.members = new Proxy(group.members, {
+    get(target, key, receiver) {
+      if (typeof key === "string" && /^\d+$/.test(key)) reads++;
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  for (const _retry of retries) assert.equal(timeline.hasWork(group), true);
+  assert.ok(reads < retries.length * 4, `checking work after retries took ${reads} reads`);
+  retries.forEach((retry, i) => assert.equal(timeline.retryPosition(group, retry), i));
+  assert.ok(reads < retries.length * 8, `locating retry rows took ${reads} reads`);
+  timeline.addUpdateAfterMember(retries[0].id, "notice", "Info", "");
+  assert.equal(timeline.retryPosition(group, retries[1]), 2);
+  timeline.discardUpdate("notice");
+  assert.equal(timeline.retryPosition(group, retries[1]), 1);
+}
+
 // Restored groups derive thought counts from transcript members, including
 // summaries written before thoughtCount was persisted.
 {
@@ -842,6 +867,28 @@ const counts = (visible) => visible.map(({ output }) => Number(/Done\((\d+) tool
     appendedEntries.at(-1).data.groups.map((group) => group.toolCallIds),
     [["before-system-error"], ["after-system-error"]],
   );
+}
+
+// Restoring a long retry burst should look ahead to the same tool only once.
+{
+  const size = 128;
+  const entries = Array.from({ length: size }, (_, i) => ({
+    type: "message", id: `retry-${i}`,
+    message: { role: "assistant", timestamp: 50_000 + i, stopReason: "error", errorMessage: "fetch failed", content: [] },
+  }));
+  entries.push(assistant("22", "retry-127", [{ id: "after-restored-retries" }]));
+  let reads = 0;
+  const counted = new Proxy(entries, {
+    get(target, key, receiver) {
+      if (typeof key === "string" && /^\d+$/.test(key)) reads++;
+      return Reflect.get(target, key, receiver);
+    },
+  });
+  await emit("session_start", {}, sessionContext(counted));
+  assert.ok(reads < size * 12, `history restore: ${reads} reads for ${size} retries`);
+  const first = new AssistantMessageComponent(entries[0].message);
+  assert.match(first.render(120).map(stripTerminalSequences).join("\n"), /128 retries/);
+  await emit("session_start", {}, sessionContext([]));
 }
 
 // Recovered transient retry errors (e.g. fetch failed / 429 rate limit) stay

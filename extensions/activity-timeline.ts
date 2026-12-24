@@ -41,6 +41,7 @@ export class ActivityTimeline {
   private toolMembers = new Map<string, string>();
   private thinkingMembers = new Map<string, string>();
   private updateMembers = new Map<string, string>();
+  private retryPositions = new WeakMap<ActivityMember, number>();
   private settledGroups = new Set<string>();
   private currentGroupId?: string;
   private sequence = 0;
@@ -174,6 +175,7 @@ export class ActivityTimeline {
       retry: true,
       retryFoldKey: foldKey,
     };
+    this.retryPositions.set(member, group.members.length);
     group.members.push(member);
     group.retryCount += 1;
     this.membersById.set(member.id, member);
@@ -188,9 +190,20 @@ export class ActivityTimeline {
    * tool has run, because an activity group is created by the first thought.
    */
   hasWork(group: ActivityGroup | undefined): boolean {
-    return Boolean(group?.members.some(
-      (member) => member.kind === "tool" || member.kind === "thinking",
-    ));
+    return Boolean(group && (group.toolCallIds.length || group.thoughtCount));
+  }
+
+  retryPosition(group: ActivityGroup, member: ActivityMember): number {
+    const position = this.retryPositions.get(member);
+    if (position !== undefined && group.members[position] === member) return position;
+    // A derived notice was inserted/removed or a group split. Repair all
+    // shifted retries together instead of searching from the start for each.
+    let found = -1;
+    group.members.forEach((child, index) => {
+      if (child.retry) this.retryPositions.set(child, index);
+      if (child === member) found = index;
+    });
+    return found;
   }
 
   addUpdateToGroup(

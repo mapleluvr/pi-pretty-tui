@@ -1,6 +1,27 @@
 # 错误模板合并方案
 
-## 工作位置与交付状态
+## v0.3.9 日用版：瞬时重试
+
+日用分支 `feat/transient-retry-folding`：以 `df1eadb` 为基础合入上游 `79317d1`（合并点 `21468e4`）。原日用版本保留在 `design/template-error-folding` 的 `f7a252e`。全局配置继续指向同一 checkout，新版运行依赖包括 `proper-lockfile`。历史版本和旧环境见下文。
+
+普通错误仍按下文的模板规则匹配。瞬时错误先按 `errorFoldKey` 处理网关包装和连接超时目标，保留状态、类型及错误代码的区别。未恢复时，各原因仍有独立的错误预览。相同 provider、model、API 的连续瞬时错误紧接非终止 assistant 消息或工具执行时，可跨原因显示一条 `↻ Retried`。这里的“恢复”仅表示 transcript 出现后续活动，未校验下一条回答的模型是否相同或是否含文字。`clean` 将继续思考或调用工具的重试计入活动组。确定性错误和用户消息打断连续段，`full` 仍逐次显示。
+
+### 重绘与恢复验证
+
+Pi 1.10.0，120 列。对最近修改的 26 份本机会话执行 `buildContextEntries()`，从中取最长的同源连续段，保留全部 63 条原始消息。分别以这段消息结尾和追加一条测试回答，离线渲染真实组件；预热后取 31 次重绘中位数。数字只覆盖该片段，未计入完整会话加载或终端输出。
+
+| 模式和结尾 | 合并点 | 修复后 | 两版行数 |
+| --- | ---: | ---: | ---: |
+| clean，未恢复 | 10.306 ms | 0.080 ms | 3 |
+| clean，追加回答 | 9.603 ms | 0.094 ms | 3 |
+| compact，未恢复 | 4.360 ms | 0.115 ms | 3 |
+| compact，追加回答 | 4.429 ms | 0.120 ms | 5 |
+
+在 `clean` 的 128 条受控 429 样本上，追加回答后为 31.012 → 0.128 ms，未恢复为 31.167 → 0.142 ms（各 11 次中位数）。顺序重绘时，连续组件共享重试段范围；历史恢复时，同一段复用下一个活动或边界的判断。活动组通过已维护的计数和成员位置判断可展开性与重试位置。原地替换同一段里的某次失败时，已展开的详情按 descriptor 更新。
+
+`npm test` 中的 `tests/transient-retry-folding.mjs` 和 `tests/regression.mjs` 统计下标访问次数，约束顺序重绘、逆序重绘、会话恢复和活动组查询，避免机器速度影响回归判定。
+
+## 初版工作位置与交付状态
 
 - checkout：`D:\Projects\TempProjects\pi-pretty-tui-error-folding`
 - 分支：`design/template-error-folding`
@@ -8,7 +29,7 @@
 - 已实现模板匹配与回归验证，并按用户要求将 `C:\Users\mapleland\.pi\agent\settings.json` 中的 pretty-tui git 来源替换为本地 checkout。`npm:pi-pretty-tui` 继续保持 `extensions: []`；已有会话运行 `/reload` 后采用新来源，新启动会话自动加载 checkout。
 - 切换前备份：`C:\Users\mapleland\.pi\agent\settings.json.bak-pretty-checkout-20261119-214436`。原管理仓库继续保留：checkout 通过 Git worktree 创建，共享其 Git object database；使用此 worktree 期间需保留原仓库。
 - `pi list` 已确认本地来源；Pi 1.5.2 的真实 loader 从全局配置中的启用条目解析到 checkout 的 `extensions/index.ts`，确认一个 pretty-tui 实例、零 loader error；真实错误折叠测试重新通过。
-- 本机 Pi 为 1.5.2；仓库开发依赖基线为 1.3.0。
+- 初版验证时本机 Pi 为 1.5.2；当时仓库开发依赖基线为 1.3.0。
 
 ## 用户任务与显示方式
 

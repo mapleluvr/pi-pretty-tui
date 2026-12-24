@@ -157,6 +157,55 @@ try {
   ];
   const socketErr = mkErr(4_000, "Connection error.: other side closed (UND_ERR_SOCKET)");
 
+  // Bound actual transcript visits rather than machine-dependent elapsed time.
+  // Alternating reasons defeat the same-template shortcut for hidden retries.
+  for (const mode of ["clean", "compact"]) {
+    await session.prompt(`/pretty-tui ${mode}`);
+    const n = 128;
+    const burst = Array.from({ length: n }, (_, i) =>
+      new AssistantMessageComponent(mkErr(10_000 + i, (i % 2 ? socketErr : mixed429[0]).errorMessage)));
+    const answer = new AssistantMessageComponent(mkAnswer(20_000, "Resumed."));
+    children.splice(0, children.length, ...burst);
+    let visits = 0;
+    host.chatContainer.children = new Proxy(children, {
+      get(target, key, receiver) {
+        if (typeof key === "string" && /^\d+$/.test(key)) visits++;
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    const renderBurst = (reverse = false) => {
+      visits = 0;
+      const result = plain((reverse ? [...children].reverse() : children).flatMap(c => c.render(120)));
+      assert.ok(visits < 24 * children.length, `${mode}: ${visits} transcript reads for ${children.length} rows`);
+      return result;
+    };
+    assert.equal((renderBurst().match(/✕ Error/g) ?? []).length, n);
+    children.push(answer);
+    assert.match(renderBurst(true), /↻ Retried .*\(\+1 other\) \[×128\]/);
+    assert.doesNotMatch(renderBurst(), /✕ Error/);
+    // Change the outcome in place, then cut the burst without changing its length or tail.
+    answer.updateContent(mkErr(20_000, "401 invalid_api_key"), false);
+    assert.equal((renderBurst().match(/✕ Error/g) ?? []).length, n + 1);
+    answer.updateContent(mkAnswer(20_000, "Resumed."), false);
+    assert.match(renderBurst(), /\[×128\]/);
+    children[64] = new UserMessageComponent("new turn");
+    const split = renderBurst();
+    assert.equal((split.match(/✕ Error/g) ?? []).length, 64);
+    assert.match(split, /\[×63\]/);
+    children[64] = burst[64];
+    assert.match(renderBurst(), /\[×128\]/);
+    // In-place replacement must also refresh expanded details with the same count and variant count.
+    const head = children[0];
+    head.handleMouse({ type: "click", button: "left", x: 2, y: 0, width: 120 });
+    assert.equal((renderBurst().match(/✕ Error/g) ?? []).length, n);
+    // Replace all socket failures, preserving two distinct reasons.
+    for (let i = 1; i < n; i += 2) {
+      burst[i].updateContent(mkErr(10_000 + i, "Connection error.: earlier retry changed (UND_ERR_SOCKET)"), false);
+    }
+    assert.match(renderBurst(), /earlier retry changed/);
+    host.chatContainer.children = children;
+  }
+
   // 2a. Unrecovered mixed HTTP JSON + WS plain 429 folds into ONE prominent red block [×3],
   // while a different unrecovered transient error (socket closed) stays a separate red block.
   for (const mode of ["clean", "compact"]) {
