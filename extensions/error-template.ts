@@ -21,3 +21,106 @@ export const errorTemplateKey = (text: string): string => {
   // Typed slots cannot collide with literal placeholders in an error.
   return JSON.stringify(parts);
 };
+
+const MAX_TRANSIENT_CLASSIFY_CHARS = 2048;
+
+const NON_TRANSIENT_ERROR_RE =
+  /\b(?:invalid_request_error|authentication_error|permission_error|not_found_error|context_length_exceeded|insufficient_quota|session_turn_limit_exceeded|api_key_disabled|billing_hard_limit_reached)\b|\b(?:http\s*|status\s*|\()?(?:400|401|403|404)\b|thought_signature|Signed GenAI history|Part boundaries|Part layout|maximum context length|quota exceeded|out of budget|turn limit|当前会话模型已回复/iu;
+
+const TRANSIENT_RETRY_ERROR_RE =
+  /\b(?:429|502|503|504|520|522|524|rate_limit_exceeded|rate[ -]?limit|rps[ -]?limit|too many requests|overloaded|service[ -]?unavailable|temporarily unavailable|upstream_error|upstream request failed|get_channel_failed|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|ECONNRESET|ETIMEDOUT|ECONNREFUSED|EPIPE|EAI_AGAIN|other side closed|connection error|request timed out|timed out|fetch failed|socket hang up|websocket error)\b|负载已经达到上限|无可用渠道|请稍后重试/iu;
+
+const PROVIDER_JSON_WRAPPER_RE = /^[A-Za-z0-9._-]{1,40}(?:\s+API)?\s+error\s*\((\d{3})\)\s*:\s*(\{[\s\S]*\})\s*$/u;
+const STATUS_JSON_WRAPPER_RE = /^(\d{3})\s+(\{[\s\S]*\})\s*$/u;
+
+function parseErrorEnvelope(raw: string): { status?: string; message: string; type?: string; code?: string } | undefined {
+  if (!raw || raw.length > MAX_TRANSIENT_CLASSIFY_CHARS) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  let status: string | undefined;
+  let jsonText: string | undefined;
+  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+    jsonText = trimmed;
+  } else {
+    const wrapped = PROVIDER_JSON_WRAPPER_RE.exec(trimmed) ?? STATUS_JSON_WRAPPER_RE.exec(trimmed);
+    if (wrapped) {
+      status = wrapped[1];
+      jsonText = wrapped[2];
+    }
+  }
+  if (!jsonText) return undefined;
+  try {
+    const parsed = JSON.parse(jsonText);
+    if (!parsed || typeof parsed !== "object") return undefined;
+    const target = (parsed as any).error && typeof (parsed as any).error === "object"
+      ? (parsed as any).error
+      : parsed;
+    const message = typeof target.message === "string" ? target.message.trim() : "";
+    if (!message) return undefined;
+    const type = typeof target.type === "string" && target.type.trim() ? target.type.trim() : undefined;
+    const code = typeof target.code === "string" && target.code.trim() ? target.code.trim() : undefined;
+    return { status, message, type, code };
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Unwraps the inner human-readable message from common gateway JSON error
+ * envelopes such as `AgentRouter API error (429): {"message":"..."}` or
+ * `{"error":{"message":"..."}}`.
+ */
+export function unwrapErrorEnvelope(raw: string): string | undefined {
+  return parseErrorEnvelope(raw)?.message;
+}
+
+/**
+ * True only for bounded, clearly transient retryable transport/rate-limit/
+ * upstream availability errors. Deterministic client/auth/schema/quota errors
+ * always return false so they remain prominent standalone boundaries.
+ */
+export function isTransientRetryError(raw: string): boolean {
+  if (!raw || raw.length > MAX_TRANSIENT_CLASSIFY_CHARS) return false;
+  if (NON_TRANSIENT_ERROR_RE.test(raw)) return false;
+  if (TRANSIENT_RETRY_ERROR_RE.test(raw)) return true;
+  const unwrapped = unwrapErrorEnvelope(raw);
+  if (!unwrapped || NON_TRANSIENT_ERROR_RE.test(unwrapped)) return false;
+  return TRANSIENT_RETRY_ERROR_RE.test(unwrapped);
+}
+
+/**
+ * Folding key for consecutive errors. Preserves HTTP status, error type, and
+ * error code distinctions (e.g. 500 vs 429 stay separate) while unifying
+ * identical transient reasons across HTTP-JSON and plain WS/SSE envelopes
+ * (such as AgentRouter 429 rate_limit_exceeded vs plain WS rate-limit text)
+ * and normalizing transient connect-timeout target addresses.
+ */
+export function errorFoldKey(raw: string): string {
+  if (!isTransientRetryError(raw)) return errorTemplateKey(raw);
+  const env = parseErrorEnvelope(raw);
+  const core = (env?.message ?? raw.trim())
+    .replace(/attempted address(?:es)?:\s*[^,)\n]+/giu, "attempted address: <ADDR>");
+  const msgKey = errorTemplateKey(core);
+  // Plain WS/SSE frames lack an HTTP status/code envelope; unify them with
+  // HTTP 429 rate-limit envelopes that carry the exact same inner message,
+  // while keeping distinct HTTP statuses (e.g. 500 vs 429) and error types/
+  // codes strictly separate.
+  const isRateLimit = /\brate[ _-]?limit|\brps[ _-]?limit|too many requests/iu.test(core);
+  const statusTag = env?.status ?? (isRateLimit ? "429" : "");
+  const codeTag = env?.code ?? (isRateLimit ? "rate_limit_exceeded" : "");
+  const typeTag = env?.type ?? "";
+  return JSON.stringify(["transient-retry", statusTag, typeTag, codeTag, msgKey]);
+}
+
+/**
+ * Compact one-line summary for a recovered transient retry error.
+ */
+export function compactRetryLabel(raw: string): string {
+  const base = (unwrapErrorEnvelope(raw) ?? raw)
+    .replace(/\s*\[\s*(?:trace|request|correlation)[ _-]?id\s*[=:]\s*[^\]\s]+\s*\]/giu, "")
+    .replace(/\s*\(\s*(?:trace|request|correlation)[ _-]?id\s*[=:]\s*[^)\s]+\s*\)/giu, "")
+    .replace(/\s+/gu, " ")
+    .trim();
+  return base || "Transient error";
+}
+

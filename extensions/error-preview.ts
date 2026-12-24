@@ -48,3 +48,22 @@ export function renderErrorPreview(
     )),
   ];
 }
+
+/**
+ * Single-line low-noise summary for a transient retry burst that has already
+ * recovered. Clicking the row expands the full raw error entries in place.
+ */
+export function renderRecoveredRetryPreview(
+  label: string,
+  width: number,
+  theme: Pick<Theme, "fg" | "bold">,
+  count: number,
+  extraVariants = 0,
+  expanded = false,
+): string[] {
+  const safe = stripTerminalSequences(label).replace(/\x1b[^\n\r]*|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/gu, "");
+  const extras = extraVariants > 0 ? ` (+${extraVariants} other)` : "";
+  const counter = expanded ? " [Collapse]" : count > 1 ? ` [×${count}]` : "";
+  const line = theme.fg("dim", `↻ Retried · ${safe || "Transient error"}${extras}${counter}`);
+  return [truncateToWidth(line, Math.max(1, width), "…")];
+}

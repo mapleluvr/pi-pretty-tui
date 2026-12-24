@@ -13,6 +13,8 @@ export type ActivityMember = {
   updateContent?: string;
   updateSeverity?: ActivitySeverity;
   persistent?: boolean;
+  retry?: boolean;
+  retryFoldKey?: string;
 };
 
 export type ActivityGroup = {
@@ -20,6 +22,7 @@ export type ActivityGroup = {
   members: ActivityMember[];
   toolCallIds: string[];
   thoughtCount: number;
+  retryCount: number;
   hardBoundarySplit?: boolean;
 };
 
@@ -79,6 +82,7 @@ export class ActivityTimeline {
       members: [],
       toolCallIds: [],
       thoughtCount: 0,
+      retryCount: 0,
     };
     this.groupsById.set(id, group);
     this.currentGroupId = id;
@@ -149,6 +153,33 @@ export class ActivityTimeline {
     if (existingId) return this.member(existingId)!;
     const group = this.ensureCurrentGroup();
     return this.appendUpdate(group, updateKey, title, content, persistent, severity);
+  }
+
+  addRetry(
+    updateKey: string,
+    label: string,
+    foldKey: string,
+  ): ActivityMember {
+    const existingId = this.updateMembers.get(updateKey);
+    if (existingId) return this.member(existingId)!;
+    const group = this.ensureCurrentGroup();
+    const member: ActivityMember = {
+      id: updateMemberId(updateKey),
+      kind: "update",
+      updateKey,
+      updateTitle: label,
+      updateContent: "",
+      updateSeverity: "info",
+      persistent: true,
+      retry: true,
+      retryFoldKey: foldKey,
+    };
+    group.members.push(member);
+    group.retryCount += 1;
+    this.membersById.set(member.id, member);
+    this.memberGroups.set(member.id, group.id);
+    this.updateMembers.set(updateKey, member.id);
+    return member;
   }
 
   /**
@@ -316,6 +347,7 @@ export class ActivityTimeline {
           .filter((member) => member.kind === "tool" && member.toolCallId)
           .map((member) => member.toolCallId!);
         group.thoughtCount = group.members.filter((member) => member.kind === "thinking").length;
+        group.retryCount = group.members.filter((member) => member.retry).length;
 
         if (following.length > 0) {
           const nextId = `activity:${++this.sequence}`;
@@ -326,6 +358,7 @@ export class ActivityTimeline {
               .filter((member) => member.kind === "tool" && member.toolCallId)
               .map((member) => member.toolCallId!),
             thoughtCount: following.filter((member) => member.kind === "thinking").length,
+            retryCount: following.filter((member) => member.retry).length,
             hardBoundarySplit: true,
           };
           const ordered = new Map<string, ActivityGroup>();

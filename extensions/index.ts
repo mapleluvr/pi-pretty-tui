@@ -1,5 +1,5 @@
-import { errorTemplateKey } from "./error-template.js";
-import { ERROR_PREVIEW_MAX_CHARS, renderErrorPreview } from "./error-preview.js";
+import { compactRetryLabel, errorFoldKey, isTransientRetryError } from "./error-template.js";
+import { ERROR_PREVIEW_MAX_CHARS, renderErrorPreview, renderRecoveredRetryPreview } from "./error-preview.js";
 import { installSelectionCopy, selectableRow, selectionMetadataActive } from "./selection-ranges.js";
 import { isNativeImageRow } from "./ansi-style.js";
 import { cardMargin, cardBackground, frameNativeRows, nativeFrameWidth } from "./full-frame.js";
@@ -158,8 +158,8 @@ export default function prettyTui(pi: ExtensionAPI) {
     // exact copies can merge, so a change past the preview still breaks a run.
     let equal = previous.raw === next.raw;
     if (!equal && previous.raw.length <= ERROR_PREVIEW_MAX_CHARS && next.raw.length <= ERROR_PREVIEW_MAX_CHARS) {
-      previous.template ??= errorTemplateKey(previous.raw.slice(previous.contentOffset));
-      next.template ??= errorTemplateKey(next.raw.slice(next.contentOffset));
+      previous.template ??= errorFoldKey(previous.raw.slice(previous.contentOffset));
+      next.template ??= errorFoldKey(next.raw.slice(next.contentOffset));
       equal = previous.template === next.template;
     }
     adjacentErrorMatches.set(next, { previous, equal });
@@ -184,24 +184,109 @@ export default function prettyTui(pi: ExtensionAPI) {
     if (index >= 0) errorChildPositions.set(component, index);
     return index;
   };
-  const unfoldedError = { hidden: false, count: 1, compact: false };
+  const isStandaloneTransientRetry = (message: any): boolean => {
+    if (message?.role !== "assistant" || message.stopReason !== "error") return false;
+    if (typeof message.content === "string") {
+      if (message.content.trim().length > 0) return false;
+    } else if (Array.isArray(message.content)) {
+      for (const item of message.content) {
+        if (!item) continue;
+        if (item.type === "toolCall") return false;
+        if (item.type === "text" && typeof item.text === "string" && item.text.trim().length > 0) return false;
+      }
+    }
+    if (thinkingOrSignatureText(message).length > 0) return false;
+    return isTransientRetryError(String(message.errorMessage ?? ""));
+  };
+  type PendingTransientRetry = { key: string; label: string; foldKey: string };
+  const pendingTransientRetries: PendingTransientRetry[] = [];
+  const absorbedRetryKeys = new Set<string>();
+  const retryErrorComponents = new Map<string, any>();
+  const clearPendingTransientRetries = () => {
+    pendingTransientRetries.length = 0;
+  };
+  const isAbsorbedRetryComponent = (component: Component | undefined): boolean => {
+    if (renderMode !== "clean" || !(component instanceof AssistantMessageComponent)) return false;
+    const msg = assistantLastMessage(component);
+    if (!isStandaloneTransientRetry(msg)) return false;
+    return absorbedRetryKeys.has(`assistant-retry:${assistantMessageKey(msg)}`);
+  };
+
+  const unfoldedError = { hidden: false, count: 1, compact: false, recovered: false, extraVariants: 0 };
+  const isAssistantTransientDescriptor = (descriptor?: ErrorDescriptor): boolean =>
+    Boolean(descriptor?.source.startsWith("[\"assistant:error\",") && isTransientRetryError(descriptor.raw));
+  const isRecoveredRetrySibling = (child: Component | undefined): boolean => {
+    if (!child) return false;
+    if (child instanceof UserMessageComponent || child instanceof CompactionSummaryMessageComponent) return false;
+    if (errorDescriptor(child) && !isAbsorbedRetryComponent(child)) return false;
+    if (child instanceof ToolExecutionComponent) return true;
+    if (child instanceof AssistantMessageComponent) {
+      return isAbsorbedRetryComponent(child) || !assistantTerminalState(assistantLastMessage(child));
+    }
+    return false;
+  };
   const errorRun = (component: Component) => {
     const descriptor = errorDescriptor(component);
     if (!descriptor || !errorChatContainer?.children) return unfoldedError;
     const children: Component[] = errorChatContainer.children;
     const index = errorChildIndex(children, component);
     if (index < 0) return unfoldedError;
-    const previous = errorDescriptor(children[index - 1]);
-    if (sameError(previous, descriptor)) return { hidden: true, count: 1, compact: true };
+    const previous = isAbsorbedRetryComponent(children[index - 1]) ? undefined : errorDescriptor(children[index - 1]);
+
+    // Check whether a contiguous burst of same-source transient assistant errors
+    // was followed by a recovery turn (non-error assistant/tool activity before
+    // any user message). Recovered bursts fold into a single low-noise dim line
+    // even across mixed transient reasons (e.g. 429 + socket closed).
+    if (isAssistantTransientDescriptor(descriptor)) {
+      let start = index;
+      while (start > 0) {
+        if (isAbsorbedRetryComponent(children[start - 1])) break;
+        const prev = errorDescriptor(children[start - 1]);
+        if (!prev || prev.source !== descriptor.source || !isAssistantTransientDescriptor(prev)) break;
+        start--;
+      }
+      let end = index;
+      while (end + 1 < children.length) {
+        if (isAbsorbedRetryComponent(children[end + 1])) break;
+        const next = errorDescriptor(children[end + 1]);
+        if (!next || next.source !== descriptor.source || !isAssistantTransientDescriptor(next)) break;
+        end++;
+      }
+      if (isRecoveredRetrySibling(children[end + 1])) {
+        if (index > start) {
+          return { hidden: true, count: 1, compact: true, recovered: true, extraVariants: 0 };
+        }
+        const keys = new Set<string>();
+        for (let i = start; i <= end; i++) {
+          const entry = errorDescriptor(children[i]);
+          if (entry) {
+            entry.template ??= errorFoldKey(entry.raw.slice(entry.contentOffset));
+            keys.add(entry.template);
+          }
+        }
+        return {
+          hidden: false,
+          count: end - start + 1,
+          compact: true,
+          recovered: true,
+          extraVariants: Math.max(0, keys.size - 1),
+        };
+      }
+    }
+
+    if (sameError(previous, descriptor)) {
+      return { hidden: true, count: 1, compact: true, recovered: false, extraVariants: 0 };
+    }
     let count = 1;
     let last = descriptor;
     for (let i = index + 1; i < children.length; i++) {
+      if (isAbsorbedRetryComponent(children[i])) break;
       const next = errorDescriptor(children[i]);
       if (!next || !sameError(last, next)) break;
       last = next;
       count++;
     }
-    return { hidden: false, count, compact: Boolean(previous) };
+    return { hidden: false, count, compact: Boolean(previous), recovered: false, extraVariants: 0 };
   };
   const emptyRows: string[] = [];
   type ErrorFormat = Parameters<typeof renderErrorPreview>[3];
@@ -221,7 +306,7 @@ export default function prettyTui(pi: ExtensionAPI) {
     return { handled: true };
   };
   const errorPreviewCache = new WeakMap<object, {
-    raw: string; width: number; theme: unknown; format: ErrorFormat; count: number; compact: boolean; padding: number; expanded: boolean; disclosureEnd: number; rows: string[];
+    raw: string; width: number; theme: unknown; format: ErrorFormat; count: number; compact: boolean; padding: number; expanded: boolean; recovered: boolean; extraVariants: number; disclosureEnd: number; rows: string[];
   }>();
   const runningColor = (theme: any, text: string): string =>
     typeof currentPromptEditor?.borderColor === "function"
@@ -675,6 +760,30 @@ export default function prettyTui(pi: ExtensionAPI) {
     theme = activityGroupTheme(group),
   ): string[] => {
     if (renderMode !== "clean" || !activityGroupRevealed(group)) return [];
+    const position = activityMemberPosition(group, member);
+    if (member.retry) {
+      const idx = group.members.findIndex((item) => item.id === member.id);
+      if (idx > 0 && group.members[idx - 1]?.retry) {
+        return position.last ? withActivityCollapse(group, member, width, []) : [];
+      }
+      let retryBurstCount = 1;
+      const keys = new Set<string>([member.retryFoldKey ?? member.updateTitle ?? ""]);
+      for (let i = idx + 1; i < group.members.length && group.members[i]?.retry; i++) {
+        retryBurstCount++;
+        keys.add(group.members[i].retryFoldKey ?? group.members[i].updateTitle ?? "");
+      }
+      const { prefix, childWidth } = activityTreeStyle(group, member, width, theme);
+      const extras = keys.size > 1 ? ` (+${keys.size - 1} other)` : "";
+      const counter = retryBurstCount > 1 ? ` [×${retryBurstCount}]` : "";
+      const label = `↻ Retried · ${member.updateTitle ?? "Transient error"}${extras}${counter}`;
+      const decorated = [
+        truncateToWidth(prefix + theme.fg("dim", truncateToWidth(label, Math.max(1, childWidth), "…")), Math.max(1, width), ""),
+      ];
+      return withActivityCollapse(
+        group, member, width,
+        position.first ? ["", ...renderActivityGroupSummary(group, width), ...decorated] : decorated,
+      );
+    }
     const { prefix, continuation, childWidth } = activityTreeStyle(group, member, width, theme);
     const style = activityUpdateStyle(member, theme);
     const title = member.updateTitle ?? "Update";
@@ -691,7 +800,6 @@ export default function prettyTui(pi: ExtensionAPI) {
     const decorated = lines.map((line, index) =>
       truncateToWidth((index === 0 ? prefix : continuation) + line, Math.max(1, width), "")
     );
-    const position = activityMemberPosition(group, member);
     return withActivityCollapse(
       group, member, width,
       position.first ? ["", ...renderActivityGroupSummary(group, width), ...decorated] : decorated,
@@ -709,30 +817,34 @@ export default function prettyTui(pi: ExtensionAPI) {
     const run = renderMode === "full" || format === "native" ? unfoldedError : errorRun(component);
     if (run.hidden) return emptyRows;
     const theme = defaultActivityTheme();
-    const { count, compact } = run;
-    const interactive = renderMode !== "full" && format !== "native" && count > 1;
+    const { count, compact, recovered, extraVariants } = run;
+    const interactive = renderMode !== "full" && format !== "native" && (count > 1 || recovered);
     const expanded = interactive && expandedErrorRuns.has(component);
     const cached = errorPreviewCache.get(component);
     if (cached?.width === width && cached.raw === raw && cached.theme === theme && cached.format === format &&
-        cached.count === count && cached.compact === compact && cached.padding === padding && cached.expanded === expanded) {
+        cached.count === count && cached.compact === compact && cached.padding === padding &&
+        cached.expanded === expanded && cached.recovered === recovered && cached.extraVariants === extraVariants) {
       if (interactive) {
-        errorDisclosureRows.set(component, { start: compact ? 0 : 1, end: cached.disclosureEnd });
+        errorDisclosureRows.set(component, { start: compact || recovered ? 0 : 1, end: cached.disclosureEnd });
         mouseClickHitTests.set(component, (event) => errorDisclosureHit(component, event));
       }
       return cached.rows;
     }
-    const headRows = renderErrorPreview(raw, width, theme, format, count, compact, padding, expanded);
+    const headRows = recovered
+      ? renderRecoveredRetryPreview(compactRetryLabel(raw), width, theme, count, extraVariants, expanded)
+      : renderErrorPreview(raw, width, theme, format, count, compact, padding, expanded);
     const disclosureEnd = headRows.length;
     let rows = headRows;
     if (interactive) {
-      errorDisclosureRows.set(component, { start: compact ? 0 : 1, end: disclosureEnd });
+      errorDisclosureRows.set(component, { start: compact || recovered ? 0 : 1, end: disclosureEnd });
       mouseClickHitTests.set(component, (event) => errorDisclosureHit(component, event));
       if (expanded && errorChatContainer?.children) {
         const children: Component[] = errorChatContainer.children;
         const index = errorChildIndex(children, component);
         if (index >= 0) {
           rows = [...headRows];
-          for (let i = index + 1; i < index + count; i++) {
+          const firstDetail = recovered ? index : index + 1;
+          for (let i = firstDetail; i < index + count; i++) {
             const retryDescriptor = errorDescriptor(children[i]);
             if (retryDescriptor) {
               rows.push(...renderErrorPreview(retryDescriptor.raw, width, theme, format, 1, true, padding, false));
@@ -741,7 +853,7 @@ export default function prettyTui(pi: ExtensionAPI) {
         }
       }
     }
-    errorPreviewCache.set(component, { raw, width, theme, format, count, compact, padding, expanded, disclosureEnd, rows });
+    errorPreviewCache.set(component, { raw, width, theme, format, count, compact, padding, expanded, recovered, extraVariants, disclosureEnd, rows });
     return rows;
   };
 
@@ -1492,6 +1604,7 @@ export default function prettyTui(pi: ExtensionAPI) {
     const renderedExpansionKey = Symbol("pretty-tui.rendered-assistant-expansion");
     const cleanThinkingRenderCacheKey = Symbol("pretty-tui.clean-thinking-render-cache");
 
+    const assistantRetryKey = (message: any) => `assistant-retry:${assistantMessageKey(message)}`;
     const assistantTerminalUpdate = (message: any): ActivityMember | undefined => {
       if (!assistantTerminalState(message)) return undefined;
       const hasToolCalls = Array.isArray(message?.content) &&
@@ -1499,6 +1612,10 @@ export default function prettyTui(pi: ExtensionAPI) {
       // Failed tools already preserve the error in their native result details;
       // avoid duplicating that payload as a second durable member.
       if (hasToolCalls) return undefined;
+      if (renderMode === "clean" && isStandaloneTransientRetry(message)) {
+        const retryKey = assistantRetryKey(message);
+        return absorbedRetryKeys.has(retryKey) ? activityTimeline.memberForUpdate(retryKey) : undefined;
+      }
       const key = `assistant-terminal:${assistantMessageKey(message)}`;
       const existing = activityTimeline.memberForUpdate(key);
       if (existing) return existing;
@@ -1703,7 +1820,14 @@ export default function prettyTui(pi: ExtensionAPI) {
       }
       const terminalMember = assistantTerminalUpdate(message);
       if (!eligibleThinking(message)) {
-        if (!terminalMember) return originalRender.call(this, width);
+        if (!terminalMember) {
+          if (isStandaloneTransientRetry(message)) {
+            retryErrorComponents.set(assistantRetryKey(message), this);
+            return renderStandaloneError(this, String(message?.errorMessage ?? ""), width, "assistant");
+          }
+          return originalRender.call(this, width);
+        }
+        errorDisclosureRows.delete(this);
         const terminalGroup = activityTimeline.groupForMember(terminalMember.id);
         if (!terminalGroup) return originalRender.call(this, width);
         activityUpdateComponents.set(terminalMember.id, this);
@@ -3781,6 +3905,7 @@ export default function prettyTui(pi: ExtensionAPI) {
     thoughtCount: number,
     activity = "done",
     nestedCount = 0,
+    retryCount = 0,
   ): string => {
     const rawActivityText = typeof activity === "string" ? activity : "done";
     const normalizedActivityText = rawActivityText.trim();
@@ -3792,12 +3917,15 @@ export default function prettyTui(pi: ExtensionAPI) {
     const thoughtLabel = thoughtCount > 0
       ? `${thoughtCount} ${thoughtCount === 1 ? "thought" : "thoughts"}`
       : "";
+    const retryLabel = retryCount > 0
+      ? `${retryCount} ${retryCount === 1 ? "retry" : "retries"}`
+      : "";
     // Without tools there is no current tool name to report, and the generic
     // "thinking" placeholder would only repeat the thought count.
     const activityLabel = count > 0 && activityText !== "done" && activityText.trim()
       ? activityText
       : "";
-    return [countLabel, thoughtLabel, activityLabel].filter(Boolean).join(" · ");
+    return [countLabel, thoughtLabel, retryLabel, activityLabel].filter(Boolean).join(" · ");
   };
 
   const summaryRow = (
@@ -3808,6 +3936,7 @@ export default function prettyTui(pi: ExtensionAPI) {
     activity: DisplayValue = "done",
     collapsedDone = false,
     nestedCount = 0,
+    retryCount = 0,
   ): DisplayRow => ({
     prefix: () => {
       const currentActivity = typeof activity === "function" ? activity() : activity;
@@ -3833,13 +3962,13 @@ export default function prettyTui(pi: ExtensionAPI) {
         : theme.fg(color, theme.bold(label));
       return title +
         theme.fg("dim", "(") +
-        theme.fg(detailColor, summaryText(count, failed, thoughtCount, currentActivity, nestedCount)) +
+        theme.fg(detailColor, summaryText(count, failed, thoughtCount, currentActivity, nestedCount, retryCount)) +
         theme.fg("dim", ")");
     },
   });
 
   const settledActivitySummaries = new WeakMap<ActivityGroup, {
-    width: number; theme: unknown; count: number; failed: number; thoughts: number;
+    width: number; theme: unknown; count: number; failed: number; thoughts: number; retries: number;
     activity: string; collapsed: boolean; nested: number; lines: string[];
   }>();
   const renderActivityGroupSummary = (
@@ -3853,6 +3982,7 @@ export default function prettyTui(pi: ExtensionAPI) {
     const settled = owner ? settledSummaries.get(owner) : undefined;
     const toolCount = group.toolCallIds.length;
     const nestedCount = group.toolCallIds.reduce((count, id) => count + nestedTools.count(id), 0);
+    const retries = group.retryCount;
     const isLiveGroup = activityTimeline.currentGroup()?.id === group.id &&
       !activityTimeline.isSettled(group.id) && !cleanRun.settled;
     if (!settled && isLiveGroup) {
@@ -3860,7 +3990,7 @@ export default function prettyTui(pi: ExtensionAPI) {
       const activity = owner ? () => cleanRun.activeToolName ?? currentCleanActivity() : "thinking";
       return block([summaryRow(
         summaryTheme, owner ? Math.max(toolCount, liveCleanToolCount()) : toolCount,
-        cleanRun.failed, group.thoughtCount, activity, collapsedDone, nestedCount,
+        cleanRun.failed, group.thoughtCount, activity, collapsedDone, nestedCount, retries,
       )]).render(width).map((line) => truncateToWidth(line, Math.max(1, width), ""));
     }
     const count = group.hardBoundarySplit ? toolCount : Math.max(settled?.count ?? 0, toolCount);
@@ -3870,13 +4000,13 @@ export default function prettyTui(pi: ExtensionAPI) {
     const activity = typeof activityValue === "function" ? activityValue() : activityValue;
     const cached = settledActivitySummaries.get(group);
     if (cached?.width === width && cached.theme === summaryTheme && cached.count === count && cached.failed === failed &&
-        cached.thoughts === thoughts && cached.activity === activity && cached.collapsed === collapsedDone &&
+        cached.thoughts === thoughts && cached.retries === retries && cached.activity === activity && cached.collapsed === collapsedDone &&
         cached.nested === nestedCount) return cached.lines;
     const lines = block([summaryRow(
-      summaryTheme, count, failed, thoughts, activity, collapsedDone, nestedCount,
+      summaryTheme, count, failed, thoughts, activity, collapsedDone, nestedCount, retries,
     )]).render(width).map((line) => truncateToWidth(line, Math.max(1, width), ""));
     settledActivitySummaries.set(group, {
-      width, theme: summaryTheme, count, failed, thoughts, activity, collapsed: collapsedDone, nested: nestedCount, lines,
+      width, theme: summaryTheme, count, failed, thoughts, retries, activity, collapsed: collapsedDone, nested: nestedCount, lines,
     });
     return lines;
   };
@@ -4076,6 +4206,24 @@ export default function prettyTui(pi: ExtensionAPI) {
           (item: any) => item.type === "text" && typeof item.text === "string" && item.text.trim().length > 0,
         );
 
+  const absorbPendingTransientRetries = () => {
+    if (pendingTransientRetries.length === 0) return;
+    const batch = pendingTransientRetries.splice(0, pendingTransientRetries.length);
+    for (const item of batch) {
+      absorbedRetryKeys.add(item.key);
+      const member = activityTimeline.addRetry(item.key, item.label, item.foldKey);
+      const component = retryErrorComponents.get(item.key);
+      if (component) {
+        errorDisclosureRows.delete(component);
+        activityUpdateComponents.set(member.id, component);
+        component.invalidate?.();
+      }
+    }
+    const group = activityTimeline.currentGroup();
+    if (group) refreshActivityGroup(group);
+    currentTui?.requestRender?.();
+  };
+
   const restoreCleanSession = (ctx: any) => {
     stopWorkingElapsedTimer();
     currentExtensionUi = ctx.ui;
@@ -4084,6 +4232,9 @@ export default function prettyTui(pi: ExtensionAPI) {
     settledSummaries.clear();
     legacySummaryLastToolCallIds.clear();
     activityTimeline.clear();
+    clearPendingTransientRetries();
+    absorbedRetryKeys.clear();
+    retryErrorComponents.clear();
     nestedTools.clear();
     responseAnswerTexts.clear();
     responseRunStartedAt = undefined;
@@ -4244,7 +4395,26 @@ export default function prettyTui(pi: ExtensionAPI) {
     const modelContextEntries = ctx.sessionManager.buildContextEntries();
     cleanContextCompacted = modelContextEntries[0]?.type === "compaction";
     const contextEntries = orderContextEntriesForTranscript(modelContextEntries);
-    for (const entry of contextEntries) {
+    const hasFollowingWorkInTurn = (fromIndex: number): boolean => {
+      for (let j = fromIndex + 1; j < contextEntries.length; j++) {
+        const next = contextEntries[j];
+        if (next.type === "compaction") return false;
+        if (next.type === "custom" && next.customType === "pretty-tui-tool-summary") return false;
+        if (next.type !== "message") continue;
+        const msg = next.message as any;
+        if (msg.role === "user") return false;
+        if (msg.role !== "assistant") continue;
+        if (isStandaloneTransientRetry(msg)) continue;
+        if (thinkingOrSignatureText(msg).length > 0 ||
+            messageContentItems(msg).some((item: any) => item?.type === "toolCall" && item.id)) {
+          return true;
+        }
+        return false;
+      }
+      return false;
+    };
+    for (let entryIndex = 0; entryIndex < contextEntries.length; entryIndex++) {
+      const entry = contextEntries[entryIndex];
       if (entry.type === "custom" && entry.customType === NESTED_SNAPSHOT_ENTRY) {
         nestedTools.restore(entry.data);
         continue;
@@ -4317,6 +4487,17 @@ export default function prettyTui(pi: ExtensionAPI) {
       }
 
       if (message.role === "assistant") {
+        if (isStandaloneTransientRetry(message)) {
+          if (hasFollowingWorkInTurn(entryIndex)) {
+            const rawError = String(message.errorMessage ?? "");
+            const retryKey = `assistant-retry:${assistantMessageKey(message)}`;
+            absorbedRetryKeys.add(retryKey);
+            activityTimeline.addRetry(retryKey, compactRetryLabel(rawError), errorFoldKey(rawError));
+          } else {
+            finishGroup();
+          }
+          continue;
+        }
         const answerText = assistantAnswerText(message);
         if (answerText) responseAnswerTexts.set(entry.id, answerText);
         const thinking = thinkingOrSignatureText(message);
@@ -4363,6 +4544,7 @@ export default function prettyTui(pi: ExtensionAPI) {
     // Seal the activity group before the compaction indicator is rendered so
     // completed work never remains labelled Running(... · thinking). A
     // lifecycle boundary overrides the minimum per-tool activity hold.
+    clearPendingTransientRetries();
     clearToolActivityHolds();
     finishCleanGroup("done");
     settleLastCleanGroup();
@@ -4415,12 +4597,16 @@ export default function prettyTui(pi: ExtensionAPI) {
   const trackThinkingActivity = (message: any): void => {
     if (message?.role !== "assistant") return;
     const thinking = thinkingOrSignatureText(message);
-    if (thinking) activityTimeline.addThinking(assistantMessageKey(message), thinking);
+    if (thinking) {
+      absorbPendingTransientRetries();
+      activityTimeline.addThinking(assistantMessageKey(message), thinking);
+    }
   };
 
   const trackPendingToolActivity = (message: any): boolean => {
     const toolCalls = pendingToolCalls(message);
     if (toolCalls.length === 0) return false;
+    absorbPendingTransientRetries();
     for (const toolCall of toolCalls) {
       activityTimeline.addTool(toolCall.id, toolCall.name ?? "tool");
       flushDeferredProviderNotices?.(toolCall.id);
@@ -4459,6 +4645,7 @@ export default function prettyTui(pi: ExtensionAPI) {
       return;
     }
     if (event.message.role !== "user") return;
+    clearPendingTransientRetries();
     finishCleanGroup("done");
     settleLastCleanGroup();
   });
@@ -4469,6 +4656,7 @@ export default function prettyTui(pi: ExtensionAPI) {
   pi.on("message_update", (event) => {
     if (hasVisibleAssistantText(event.message)) {
       trackThinkingActivity(event.message);
+      clearPendingTransientRetries();
       clearToolActivityHolds();
       closeAtAssistantBoundary(event.message, "done");
       return;
@@ -4480,6 +4668,7 @@ export default function prettyTui(pi: ExtensionAPI) {
     if (event.message?.role === "assistant") responseHasAssistantMessage = true;
     if (hasVisibleAssistantText(event.message)) {
       trackThinkingActivity(event.message);
+      clearPendingTransientRetries();
       closeAtAssistantBoundary(event.message, "done");
       cleanRun.activity = "done";
       settleLastCleanGroup();
@@ -4487,7 +4676,17 @@ export default function prettyTui(pi: ExtensionAPI) {
     }
     trackThinkingActivity(event.message);
     trackPendingToolActivity(event.message);
+    if (isStandaloneTransientRetry(event.message)) {
+      const rawError = String((event.message as any).errorMessage ?? "");
+      pendingTransientRetries.push({
+        key: `assistant-retry:${assistantMessageKey(event.message)}`,
+        label: compactRetryLabel(rawError),
+        foldKey: errorFoldKey(rawError),
+      });
+      return;
+    }
     if (assistantTerminalState(event.message)) {
+      clearPendingTransientRetries();
       clearToolActivityHolds();
       finishCleanGroup("done");
       settleLastCleanGroup();
@@ -4525,6 +4724,7 @@ export default function prettyTui(pi: ExtensionAPI) {
       refreshNestedTools(event.toolCallId);
       return;
     }
+    absorbPendingTransientRetries();
     activityTimeline.addTool(event.toolCallId, event.toolName);
     flushDeferredProviderNotices?.(event.toolCallId);
     if (!cleanRun.currentToolCallIds.includes(event.toolCallId)) {
@@ -4602,6 +4802,7 @@ export default function prettyTui(pi: ExtensionAPI) {
     }
 
     clearPendingToolActivities();
+    clearPendingTransientRetries();
     // Keep the notice visible if its planned tool never entered the timeline.
     flushDeferredProviderNotices?.();
     // Finalize the last group after retries/compaction have definitely ended.

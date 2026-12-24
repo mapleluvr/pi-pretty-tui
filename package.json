@@ -15,7 +15,7 @@
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
-    "test": "npm run typecheck && node --test tests/error-template.test.mjs && node tests/regression.mjs && node tests/coexistence.mjs && node tests/error-folding-host.mjs && node tests/selection-ranges.mjs && node tests/selection-options.mjs && node tests/markdown-spacing.mjs && node tests/markdown-emphasis.mjs",
+    "test": "npm run typecheck && node --test tests/error-template.test.mjs && node tests/regression.mjs && node tests/coexistence.mjs && node tests/error-folding-host.mjs && node tests/transient-retry-folding.mjs && node tests/selection-ranges.mjs && node tests/selection-options.mjs && node tests/markdown-spacing.mjs && node tests/markdown-emphasis.mjs",
     "test:selection-pty": "python3 tests/selection-pty.py",
     "bench:selection": "node tests/selection-benchmark.mjs",
     "test:selection-cli": "python3 tests/selection-cli.py",

@@ -819,8 +819,9 @@ const counts = (visible) => visible.map(({ output }) => Number(/Done\((\d+) tool
   }
 }
 
-// Assistant/system errors are standalone hard boundaries, so a later retry
-// starts a fresh activity group.
+// Non-transient assistant/system errors remain standalone hard boundaries, so
+// a later turn starts a fresh activity group; transient retry errors that
+// recover immediately stay inside the active group.
 {
   appendedEntries.length = 0;
   await emit("session_start", {}, sessionContext([]));
@@ -828,7 +829,7 @@ const counts = (visible) => visible.map(({ output }) => Number(/Done\((\d+) tool
   await emit("tool_execution_start", { toolName: "bash", toolCallId: "before-system-error" });
   await emit("tool_execution_end", { toolName: "bash", toolCallId: "before-system-error", isError: false });
   await emit("message_end", {
-    message: { role: "assistant", stopReason: "error", errorMessage: "fetch failed", content: [] },
+    message: { role: "assistant", stopReason: "error", errorMessage: "401 invalid_api_key", content: [] },
   });
   await emit("tool_execution_start", { toolName: "obs_recall", toolCallId: "after-system-error" });
   await emit("tool_execution_end", { toolName: "obs_recall", toolCallId: "after-system-error", isError: false });
@@ -840,6 +841,30 @@ const counts = (visible) => visible.map(({ output }) => Number(/Done\((\d+) tool
   assert.deepEqual(
     appendedEntries.at(-1).data.groups.map((group) => group.toolCallIds),
     [["before-system-error"], ["after-system-error"]],
+  );
+}
+
+// Recovered transient retry errors (e.g. fetch failed / 429 rate limit) stay
+// inside the ongoing activity group instead of fragmenting Done(...) rows.
+{
+  appendedEntries.length = 0;
+  await emit("session_start", {}, sessionContext([]));
+  await emit("agent_start");
+  await emit("tool_execution_start", { toolName: "bash", toolCallId: "before-transient-retry" });
+  await emit("tool_execution_end", { toolName: "bash", toolCallId: "before-transient-retry", isError: false });
+  await emit("message_end", {
+    message: { role: "assistant", stopReason: "error", errorMessage: "fetch failed", content: [] },
+  });
+  await emit("tool_execution_start", { toolName: "obs_recall", toolCallId: "after-transient-retry" });
+  await emit("tool_execution_end", { toolName: "obs_recall", toolCallId: "after-transient-retry", isError: false });
+  await emit("agent_settled");
+  assert.deepEqual(
+    appendedEntries.at(-1).data.groups.map((group) => group.lastToolCallId),
+    ["after-transient-retry"],
+  );
+  assert.deepEqual(
+    appendedEntries.at(-1).data.groups.map((group) => group.toolCallIds),
+    [["before-transient-retry", "after-transient-retry"]],
   );
 }
 
