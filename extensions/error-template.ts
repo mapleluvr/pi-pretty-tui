@@ -88,6 +88,10 @@ export function isTransientRetryError(raw: string): boolean {
   return TRANSIENT_RETRY_ERROR_RE.test(unwrapped);
 }
 
+// AgentRouter sends this reason as either JSON or a prefixed text frame.
+// Only the transport prefix may differ; keep the delay for final failures.
+const RATE_LIMIT_FRAME = /^(?:rate_limit_exceeded: )?(Rate limit exceeded\. Please retry later\. \[trace_id=[a-zA-Z0-9_-]{8,128}\](?: Please try again in \d+s\.)?)$/u;
+
 /**
  * Folding key for consecutive errors. Preserves HTTP status, error type, and
  * error code distinctions (e.g. 500 vs 429 stay separate) while unifying
@@ -99,6 +103,7 @@ export function errorFoldKey(raw: string): string {
   if (!isTransientRetryError(raw)) return errorTemplateKey(raw);
   const env = parseErrorEnvelope(raw);
   const core = (env?.message ?? raw.trim())
+    .replace(RATE_LIMIT_FRAME, "$1")
     .replace(/attempted address(?:es)?:\s*[^,)\n]+/giu, "attempted address: <ADDR>");
   const msgKey = errorTemplateKey(core);
   // Plain WS/SSE frames lack an HTTP status/code envelope; unify them with
@@ -113,10 +118,15 @@ export function errorFoldKey(raw: string): string {
 }
 
 /**
- * Compact one-line summary for a recovered transient retry error.
+ * Compact one-line summary for a pending or recovered transient retry.
  */
 export function compactRetryLabel(raw: string): string {
-  const base = (unwrapErrorEnvelope(raw) ?? raw)
+  const message = unwrapErrorEnvelope(raw) ?? raw.trim();
+  if (RATE_LIMIT_FRAME.test(message)) return "Rate limit exceeded.";
+  // Only trust a short plain title that repeats the gateway's status code.
+  const gateway = /^(?:[a-z0-9._-]{1,40} API error \((50[234])\):\s*\1|(50[234]))\s+<html>\s*<head>\s*<title>(50[234]) ([a-z -]{1,64})<\/title>/iu.exec(message);
+  if (gateway && (gateway[1] ?? gateway[2]) === gateway[3]) return `${gateway[3]} ${gateway[4]}`;
+  const base = message
     .replace(/\s*\[\s*(?:trace|request|correlation)[ _-]?id\s*[=:]\s*[^\]\s]+\s*\]/giu, "")
     .replace(/\s*\(\s*(?:trace|request|correlation)[ _-]?id\s*[=:]\s*[^)\s]+\s*\)/giu, "")
     .replace(/\s+/gu, " ")

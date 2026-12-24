@@ -47,9 +47,23 @@ const {
   assert.notEqual(errorFoldKey(json429A), errorFoldKey(socketErr));
   assert.notEqual(errorFoldKey(json429A), errorFoldKey(rpsErr));
 
-  assert.equal(compactRetryLabel(json429A), "Rate limit exceeded. Please retry later.");
-  assert.equal(compactRetryLabel(plain429B), "Rate limit exceeded. Please retry later.");
+  // The provider alternates a JSON envelope and a prefixed text frame.
+  // Pi owns the countdown. Hide obsolete advice on a status row but keep
+  // the original delay in the identity of a final, unresolved failure.
+  const delayed = json429A.replace("]", "] Please try again in 5s.");
+  const prefixed = `rate_limit_exceeded: ${plain429B} Please try again in 5s.`;
+  for (const rateLimit of [json429A, plain429B, delayed, prefixed]) {
+    assert.equal(compactRetryLabel(rateLimit), "Rate limit exceeded.");
+  }
+  assert.equal(errorFoldKey(delayed), errorFoldKey(prefixed));
+  assert.notEqual(errorFoldKey(delayed), errorFoldKey(delayed.replace("5s.", "8s.")));
+  assert.notEqual(errorFoldKey(delayed), errorFoldKey(delayed.replace("rate_limit_exceeded", "no_capacity")));
+  assert.notEqual(errorFoldKey(delayed), errorFoldKey(delayed.replace("(429)", "(503)")));
+  assert.notEqual(errorFoldKey(prefixed), errorFoldKey(prefixed.replace("Please retry later.", "Check your plan.")));
   assert.equal(compactRetryLabel(rpsErr), "RPS limit exceeded, limit=5 (base=5)");
+  const timeoutHtml = "AgentRouter API error (504): 504 <html>\r\n<head><title>504 Gateway Time-out</title></head>\r\n<body>timeout</body></html>";
+  assert.equal(compactRetryLabel(timeoutHtml), "504 Gateway Time-out");
+  assert.match(compactRetryLabel(timeoutHtml.replace("title>504", "title>503")), /^AgentRouter/);
 
   // Deterministic / auth / schema / quota / turn-cap errors are never transient.
   for (const hard of [
@@ -236,7 +250,7 @@ try {
     );
     const collapsed = plain(children.flatMap((c) => c.render(120)));
     assert.equal((collapsed.match(/↻ Retried/g) ?? []).length, 1, `${mode}: single recovered line`);
-    assert.match(collapsed, /Rate limit exceeded\. Please retry later\. \(\+1 other\) \[×4\]/);
+    assert.match(collapsed, /Rate limit exceeded\. \(\+1 other\) \[×4\]/);
     assert.equal((collapsed.match(/✕ Error/g) ?? []).length, 0, `${mode}: no red error spam after recovery`);
     assert.ok(collapsed.includes("Recovered answer."));
 
@@ -311,13 +325,35 @@ try {
   await session.extensionRunner.emit({ type: "tool_execution_end", toolName: "bash", toolCallId: "t1", result: {}, isError: false });
   tool1Comp.updateResult({ content: [{ type: "text", text: "1" }] }, false);
 
-  // Two retries happen before tool2: while pending, red error [×2] is visible!
-  children.push(err1Comp, err2Comp);
+  // Pi emits message_end before scheduling backoff. The failed attempt stays
+  // in the transcript during both the timer and the next in-flight request.
+  const live = { session: { autoRetryEnabled: true, retryAttempt: 0 }, ...host, renderSessionItems() {} };
+  InteractiveMode.prototype.renderSessionEntries.call(live, []);
+  const liveRows = () => plain(children.flatMap(c => c.render(120))).trim();
+  children.push(err1Comp);
   await session.extensionRunner.emit({ type: "message_end", message: mixed429[0] });
+  assert.doesNotMatch(liveRows(), /✕ Error|trace_id|↻ Retried/);
+  await session.extensionRunner.emit({ type: "agent_end", messages: [mixed429[0]] });
+  live.session.retryAttempt = 1;
+  assert.equal(liveRows(), "● Running(1 tool call · retrying 1)");
+  await session.extensionRunner.emit({ type: "agent_start" });
+  const streaming = new AssistantMessageComponent({ ...mkAnswer(1_500, ""), content: [] });
+  children.push(streaming);
+  assert.equal(liveRows(), "● Running(1 tool call · retrying 1)", "empty stream is not recovery");
+  children.pop();
+  children.push(err2Comp);
   await session.extensionRunner.emit({ type: "message_end", message: mixed429[1] });
-  const duringRetry = plain(children.flatMap((c) => c.render(120)));
-  assert.equal((duringRetry.match(/✕ Error/g) ?? []).length, 1, "live retry shows prominent red error");
-  assert.match(duringRetry, /×2/);
+  live.session.retryAttempt = 2;
+  assert.equal(liveRows(), "● Running(1 tool call · retrying 2)");
+  await session.prompt("/pretty-tui compact");
+  const pendingCompact = liveRows();
+  assert.equal((pendingCompact.match(/↻ Retrying 2/g) ?? []).length, 1);
+  assert.doesNotMatch(pendingCompact, /✕ Error|trace_id|↻ Retried/);
+  await session.prompt("/pretty-tui full");
+  assert.match(liveRows(), /trace_id=015d9369/);
+  await session.prompt("/pretty-tui clean");
+  assert.equal(liveRows(), "● Running(1 tool call · retrying 2)");
+  live.session.retryAttempt = 0;
 
   // Recovery: tool2 starts and completes -> retries absorbed into single activity group!
   children.push(tool2Comp);
@@ -344,7 +380,7 @@ try {
   const expandedClean = plain(children.flatMap((c) => c.render(120)));
   assert.match(expandedClean, /Done\(2 tool calls · 2 retries\)/);
   assert.equal((expandedClean.match(/↻ Retried/g) ?? []).length, 1);
-  assert.match(expandedClean, /↻ Retried · Rate limit exceeded\. Please retry later\. \[×2\]/);
+  assert.match(expandedClean, /↻ Retried · Rate limit exceeded\. \[×2\]/);
   assert.equal(err2Comp.render(120).length, 0);
 
   // 2g. Clean-mode unrecovered retry at end of run stays prominent red and never gets absorbed!
@@ -368,6 +404,45 @@ try {
   assert.equal((unrecoveredClean.match(/✕ Error/g) ?? []).length, 1, "unrecovered error stays prominent red");
   assert.match(unrecoveredClean, /×2/);
   assert.ok(!unrecoveredClean.includes("↻ Retried"));
+
+  // 2h. First request rate-limited, with no tool group. Do not expose the
+  // gateway payload until final failure, and preserve the original for export.
+  const limit = mkErr(30_000, mixed429[0].errorMessage.replace("]", "] Please try again in 5s."));
+  await session.extensionRunner.emit({ type: "agent_start" });
+  children.splice(0, children.length, new AssistantMessageComponent(limit));
+  await session.extensionRunner.emit({ type: "message_end", message: limit });
+  live.session.retryAttempt = 1;
+  assert.equal(liveRows(), "↻ Retrying 1 · Rate limit exceeded.");
+  assert.doesNotMatch(liveRows(), /✕ Error|trace_id|AgentRouter API|↻ Retried/);
+  await rm(dirname(savedErrorPath), { recursive: true, force: true });
+  savedErrorPath = undefined;
+  await session.prompt("/pretty-tui save-error");
+  assert.ok(savedErrorPath);
+  assert.equal(await readFile(savedErrorPath, "utf8"), limit.errorMessage);
+  live.session.retryAttempt = 0;
+  await session.extensionRunner.emit({ type: "agent_settled", aborted: true });
+  assert.match(liveRows(), /✕ Error · AgentRouter API error \(429\)/);
+
+  // A previous failure must stay visible during another turn's retry.
+  await session.extensionRunner.emit({ type: "agent_start" });
+  const later = mkErr(31_000, "fetch failed");
+  children.push(new UserMessageComponent("again"), new AssistantMessageComponent(later));
+  await session.extensionRunner.emit({ type: "message_end", message: later });
+  live.session.retryAttempt = 1;
+  assert.match(liveRows(), /✕ Error · AgentRouter API error \(429\)/);
+  assert.match(liveRows(), /↻ Retrying 1 · fetch failed/);
+  live.session.retryAttempt = 0;
+  await session.extensionRunner.emit({ type: "agent_settled" });
+  assert.match(liveRows(), /✕ Error · fetch failed/);
+
+  for (const failure of [hardErr, { ...limit, timestamp: 32_000, content: [{ type: "text", text: "Partial answer" }] }, limit]) {
+    live.session.autoRetryEnabled = failure !== limit;
+    await session.extensionRunner.emit({ type: "agent_start" });
+    children.splice(0, children.length, new AssistantMessageComponent(failure));
+    await session.extensionRunner.emit({ type: "message_end", message: failure });
+    assert.match(liveRows(), /✕ Error/, "hard errors, partial responses and disabled retries stay prominent");
+    await session.extensionRunner.emit({ type: "agent_settled" });
+  }
 
   console.log("Transient retry folding real Pi host tests passed.");
 } finally {

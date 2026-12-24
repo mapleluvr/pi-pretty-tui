@@ -2,9 +2,15 @@
 
 ## v0.3.9 日用版：瞬时重试
 
-日用分支 `feat/transient-retry-folding`：以 `df1eadb` 为基础合入上游 `79317d1`（合并点 `21468e4`）。原日用版本保留在 `design/template-error-folding` 的 `f7a252e`。全局配置继续指向同一 checkout，新版运行依赖包括 `proper-lockfile`。历史版本和旧环境见下文。
+日用来源为 `git:github.com/mapleluvr/pi-pretty-tui`，跟踪 fork 的 `main`。`feat/transient-retry-folding` 从 `df1eadb` 合入上游 `79317d1`（合并点 `21468e4`），经性能修复后于 `882ae10` 快进至 `main`。原 D 盘 worktree 仅作开发使用，和 Pi 管理的仓库共享 Git 对象。历史版本和旧环境见下文。
 
-普通错误仍按下文的模板规则匹配。瞬时错误先按 `errorFoldKey` 处理网关包装和连接超时目标，保留状态、类型及错误代码的区别。未恢复时，各原因仍有独立的错误预览。相同 provider、model、API 的连续瞬时错误紧接非终止 assistant 消息或工具执行时，可跨原因显示一条 `↻ Retried`。这里的“恢复”仅表示 transcript 出现后续活动，未校验下一条回答的模型是否相同或是否含文字。`clean` 将继续思考或调用工具的重试计入活动组。确定性错误和用户消息打断连续段，`full` 仍逐次显示。
+普通错误仍按下文的模板规则匹配。瞬时错误先按 `errorFoldKey` 处理网关包装和连接超时目标，保留状态、类型及错误代码的区别。自动重试关闭、取消或结束且未恢复时，各原因仍有独立的错误预览。相同 provider、model、API 的连续瞬时错误紧接非终止 assistant 消息或工具执行时，可跨原因显示一条 `↻ Retried`。这里的“恢复”仅表示 transcript 出现后续活动，未校验下一条回答的模型是否相同或是否含文字。`clean` 将继续思考或调用工具的重试计入活动组。确定性错误和用户消息打断连续段，`full` 仍逐次显示。
+
+### 实时重试与历史回放
+
+Pi 在 `message_end` 之后才决定是否自动重试。`clean` 和 `compact` 仅对正在运行、已启用自动重试且处于本轮待处理集合的独立瞬时错误显示临时状态。先显示 `retry pending`，确认尝试次数后显示 `retrying 1` 等。Pi 的 `retryAttempt` 覆盖倒计时和下一次请求在途阶段，`isRetrying` 只覆盖等待。空的流式消息不提前触发恢复。折叠的工具组在 Running 行显示状态；其他场景用一行提示原因，省略网关推荐的等待秒数。最终失败的模板匹配仍保留秒数、类型和错误码。
+
+`agent_end` 仅结束一次尝试。新工具、思考或正文到达时按原有方式归组；`agent_settled`、新用户消息和压缩边界清除临时状态。历史回放保持原有最终错误预览，`full` 和 `save-error` 保留各次记录的访问路径。
 
 ### 重绘与恢复验证
 
